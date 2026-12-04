@@ -1,2 +1,2 @@
 # Progress
-* [当前项目进度](current.md) - v0.6.1-cn.1 已发布并替换本机共享 MCP 程序；Windows CI 与真实双库验证通过，原目录结构保留，旧连接需重连。
+* [当前项目进度](current.md) - v0.9.1-cn.1 已合入上游 v0.9.1 并完成中文检索缓存、关联保留、并发写锁及 progress/current 过长治理与本机部署。

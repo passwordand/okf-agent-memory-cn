@@ -59,6 +59,8 @@ func renderUsageTo(w io.Writer) {
   --strict               Gate connectivity warnings and trust gaps as errors in validate
   --drift                Check descriptions and code_refs for drift in validate
   --stale                Gate expired review dates (stale_after) as errors in validate
+  --scorecard            Compute bundle quality scorecard across 3 pillars in validate
+  --min-score <N>        Gate minimum quality score threshold (0-100) in validate
 
 `)
 }
@@ -87,6 +89,12 @@ func init() {
 		Run:        cmdShow,
 	})
 	Register(&Command{
+		Name:       "changes",
+		Summary:    "Query concept changes within a time range (--since / --until)",
+		PrintUsage: printChangesUsage,
+		Run:        cmdChanges,
+	})
+	Register(&Command{
 		Name:       "create",
 		Summary:    "Create a new concept with automated bookkeeping",
 		PrintUsage: printCreateUsage,
@@ -106,7 +114,7 @@ func init() {
 	})
 	Register(&Command{
 		Name:       "init",
-		Summary:    "Initialize a new OKF v0.2 bundle (index.md, log.md)",
+		Summary:    "Initialize a new OKF v0.3 bundle (index.md, log.md)",
 		PrintUsage: printInitUsage,
 		Run:        cmdInit,
 	})

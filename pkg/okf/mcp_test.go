@@ -87,8 +87,8 @@ func TestMCPHandshakeAndToolsList(t *testing.T) {
 		t.Fatalf("Expected result map in response 2, got %T", r2.Result)
 	}
 	tools, ok := r2Map["tools"].([]any)
-	if !ok || len(tools) != 7 {
-		t.Fatalf("Expected 7 tools in tools/list, got %v", r2Map["tools"])
+	if !ok || len(tools) != 8 {
+		t.Fatalf("Expected 8 tools in tools/list, got %v", r2Map["tools"])
 	}
 }
 
@@ -117,7 +117,7 @@ func TestMCPToolsListOutputSchemas(t *testing.T) {
 			t.Errorf("Tool %q inputSchema missing", name)
 		}
 	}
-	for _, name := range []string{"okf_init", "okf_search", "okf_show", "okf_validate", "okf_create", "okf_update", "okf_relate"} {
+	for _, name := range []string{"okf_init", "okf_search", "okf_show", "okf_validate", "okf_create", "okf_update", "okf_relate", "okf_changes"} {
 		if !seen[name] {
 			t.Errorf("Tool %q missing", name)
 		}
@@ -214,7 +214,7 @@ func TestMCPMutationMetadataSchemas(t *testing.T) {
 		}
 		schema := tool["inputSchema"].(map[string]any)
 		props := schema["properties"].(map[string]any)
-		for _, field := range []string{"type", "status", "tags"} {
+		for _, field := range []string{"type", "status", "tags", "stale_after", "change_note"} {
 			if _, ok := props[field]; !ok {
 				t.Errorf("%s schema missing %s", name, field)
 			}
@@ -241,6 +241,8 @@ func TestMCPOutputSchemasProperties(t *testing.T) {
 		p, _ := schema["properties"].(map[string]any)
 		return p
 	}
+
+	// okf_init fields
 	for _, field := range []string{"status", "bundle_path"} {
 		if _, ok := props("okf_init")[field]; !ok {
 			t.Errorf("okf_init outputSchema missing %q", field)
@@ -277,10 +279,18 @@ func TestMCPOutputSchemasProperties(t *testing.T) {
 			t.Errorf("%s outputSchema missing 'message'", mTool)
 		}
 	}
+
+	// okf_changes envelope
+	for _, want := range []string{"since", "until", "total", "changes"} {
+		if _, ok := props("okf_changes")[want]; !ok {
+			t.Errorf("okf_changes outputSchema missing %q", want)
+		}
+	}
 }
 
 func TestMCPInitMissingBundleInSameSession(t *testing.T) {
 	bundleDir := filepath.Join(t.TempDir(), "knowledge")
+	t.Setenv("OKF_MCP_ROOT", bundleDir)
 	before := runMCPConversation(t, bundleDir, []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
@@ -1476,6 +1486,36 @@ func TestMCP_SearchAndShow_MultiScopeLayering(t *testing.T) {
 		t.Errorf("Expected project shared concept to shadow lower layers, got: %+v", allResults[0])
 	}
 
+	// Bare IDs use the nearest scope, and both result forms report it.
+	for _, tc := range []struct{ id, scope, title string }{
+		{"decisions/shared", "project", "Project Shared Concept"},
+		{"decisions/user-only", "user", "User Only Concept"},
+		{"decisions/system-only", "system", "System Only Concept"},
+	} {
+		responses := runMCPConversation(t, projKnowledge, []string{
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"okf_show","arguments":{"concept_id":"` + tc.id + `"}}}`,
+		})
+		if len(responses) != 1 {
+			t.Fatalf("responses: %+v", responses)
+		}
+		result := responses[0].Result.(map[string]any)
+		if result["isError"] == true {
+			t.Fatalf("lookup failed: %+v", result)
+		}
+		structured := result["structuredContent"].(map[string]any)
+		if structured["scope"] != tc.scope || structured["title"] != tc.title {
+			t.Fatalf("unexpected structured content: %+v", structured)
+		}
+		text := result["content"].([]any)[0].(map[string]any)["text"].(string)
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded["scope"] != tc.scope || decoded["title"] != tc.title {
+			t.Fatalf("unexpected text: %s", text)
+		}
+	}
+
 	// 3. Show concepts across all scopes
 	showInputs := []string{
 		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"okf_show","arguments":{"bundle":"` + jsonPath(projKnowledge) + `","concept_id":"decisions/proj-only"}}}`,
@@ -1513,5 +1553,145 @@ func TestMCP_SearchAndShow_MultiScopeLayering(t *testing.T) {
 	respErrMap, _ := showResps[4].Result.(map[string]any)
 	if respErrMap["isError"] != true {
 		t.Errorf("Expected traversal show to return isError: true, got: %+v", showResps[4])
+	}
+}
+
+func TestMCPFreshnessSchemasAndTools(t *testing.T) {
+	// 1. Verify schemas advertise with_git_freshness, drift_git, trust_tier, and staleness
+	byName := map[string]map[string]any{}
+	for _, tool := range GetMCPTools() {
+		name, _ := tool["name"].(string)
+		byName[name] = tool
+	}
+	for _, name := range []string{"okf_search", "okf_show"} {
+		inProps := byName[name]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		if _, ok := inProps["with_git_freshness"]; !ok {
+			t.Errorf("%s inputSchema missing with_git_freshness", name)
+		}
+	}
+	valInProps := byName["okf_validate"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	if _, ok := valInProps["drift_git"]; !ok {
+		t.Errorf("okf_validate inputSchema missing drift_git")
+	}
+
+	searchItemProps := byName["okf_search"]["outputSchema"].(map[string]any)["properties"].(map[string]any)["results"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	for _, field := range []string{"trust_tier", "staleness"} {
+		if _, ok := searchItemProps[field]; !ok {
+			t.Errorf("okf_search outputSchema item missing %s", field)
+		}
+	}
+	showOutProps := byName["okf_show"]["outputSchema"].(map[string]any)["properties"].(map[string]any)
+	for _, field := range []string{"trust_tier", "staleness"} {
+		if _, ok := showOutProps[field]; !ok {
+			t.Errorf("okf_show outputSchema missing %s", field)
+		}
+	}
+
+	// 2. Functional test inside a real Git repo
+	requireGit(t)
+	repoDir := t.TempDir()
+	runGit(t, repoDir, nil, "init")
+
+	bundleDir := filepath.Join(repoDir, "knowledge")
+	if err := os.MkdirAll(filepath.Join(bundleDir, "decisions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg/api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg/api/handler.go"), []byte("package api\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "index.md"), []byte("---\nokf_version: \"0.3\"\n---\n# Index\n- [API Rule](decisions/api.md) - API design rule\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "decisions/api.md"), []byte(`---
+type: Decision
+title: API Rule
+description: API design rule
+code_refs:
+  - pkg/api/handler.go
+generated:
+  by: agent/mcp
+  at: "2026-04-01T00:00:00Z"
+verified:
+  - by: human:alice
+    at: "2026-04-02T00:00:00Z"
+---
+API body
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := "2026-08-01T10:00:00+00:00"
+	runGit(t, repoDir, nil, "add", ".")
+	runGit(t, repoDir, []string{"GIT_AUTHOR_DATE=" + t1, "GIT_COMMITTER_DATE=" + t1}, "commit", "-m", "initial")
+	expectedHash := runGit(t, repoDir, nil, "rev-parse", "--short", "HEAD")
+
+	// Newer code commit so drift_git flags decisions/api.md
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg/api/handler.go"), []byte("package api\nfunc Handle() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t2 := "2026-08-05T10:00:00+00:00"
+	runGit(t, repoDir, nil, "add", "pkg/api/handler.go")
+	runGit(t, repoDir, []string{"GIT_AUTHOR_DATE=" + t2, "GIT_COMMITTER_DATE=" + t2}, "commit", "-m", "update handler")
+
+	bPath := jsonPath(bundleDir)
+	inputs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"okf_search","arguments":{"bundle":"` + bPath + `","query":"API","scope":"project"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"okf_search","arguments":{"bundle":"` + bPath + `","query":"API","scope":"project","with_git_freshness":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"okf_show","arguments":{"bundle":"` + bPath + `","concept_id":"decisions/api","with_git_freshness":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"okf_validate","arguments":{"bundle":"` + bPath + `","strict":false,"drift_git":true}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"okf_search","arguments":{"bundle":"` + bPath + `","query":"API","with_git_freshness":"yes"}}}`,
+	}
+
+	resps := runMCPConversation(t, bundleDir, inputs)
+	if len(resps) != 5 {
+		t.Fatalf("expected 5 responses, got %d", len(resps))
+	}
+
+	// id 1: default search -> frontmatter
+	r1 := resps[0].Result.(map[string]any)["structuredContent"].(map[string]any)["results"].([]any)[0].(map[string]any)
+	if r1["trust_tier"] != TrustTierHumanReviewed {
+		t.Errorf("id 1 expected trust_tier human-reviewed, got %v", r1["trust_tier"])
+	}
+	if r1["staleness"].(map[string]any)["provider"] != FreshnessProviderFrontmatter {
+		t.Errorf("id 1 expected frontmatter provider, got %v", r1["staleness"])
+	}
+
+	// id 2: git-enriched search -> git + expectedHash
+	r2 := resps[1].Result.(map[string]any)["structuredContent"].(map[string]any)["results"].([]any)[0].(map[string]any)
+	st2 := r2["staleness"].(map[string]any)
+	if st2["provider"] != FreshnessProviderGit || st2["commit"] != expectedHash {
+		t.Errorf("id 2 expected git provider + %s, got %v", expectedHash, st2)
+	}
+
+	// id 3: git-enriched show -> git + expectedHash + trust_tier
+	r3 := resps[2].Result.(map[string]any)["structuredContent"].(map[string]any)
+	if r3["trust_tier"] != TrustTierHumanReviewed {
+		t.Errorf("id 3 expected trust_tier human-reviewed, got %v", r3["trust_tier"])
+	}
+	st3 := r3["staleness"].(map[string]any)
+	if st3["provider"] != FreshnessProviderGit || st3["commit"] != expectedHash {
+		t.Errorf("id 3 expected git provider + %s, got %v", expectedHash, st3)
+	}
+
+	// id 4: validate with drift_git: true -> warning for decisions/api.md
+	r4 := resps[3].Result.(map[string]any)["structuredContent"].(map[string]any)
+	warns, _ := r4["warnings"].([]any)
+	foundDrift := false
+	for _, w := range warns {
+		if s, ok := w.(string); ok && strings.Contains(s, "decisions/api.md") && strings.Contains(s, "newer Git commit") {
+			foundDrift = true
+		}
+	}
+	if !foundDrift {
+		t.Errorf("id 4 expected drift_git warning for decisions/api.md, got %v", warns)
+	}
+
+	// id 5: invalid non-boolean with_git_freshness -> isError: true
+	r5 := resps[4].Result.(map[string]any)
+	if r5["isError"] != true {
+		t.Errorf("id 5 expected isError: true for non-boolean with_git_freshness, got %+v", r5)
 	}
 }

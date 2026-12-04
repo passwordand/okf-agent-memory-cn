@@ -4,9 +4,11 @@ import (
 	"bufio"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -92,6 +94,13 @@ func RunMCPServerIO(bundleDir string, in io.Reader, out io.Writer) error {
 	bundleOnly := rootDir != ""
 	if rootDir == "" {
 		if bundleDir != "" && bundleDir != "." {
+			// The root is derived from the bundle's own path, so make that path
+			// absolute first: resolveBundleDir joins a relative bundle path to the
+			// root, and a relative "docs/knowledge" would otherwise be joined to
+			// its own parent and resolve to "docs/docs/knowledge".
+			if absBundle, err := filepath.Abs(bundleDir); err == nil {
+				bundleDir = absBundle
+			}
 			cleanBundle := filepath.Clean(bundleDir)
 			rootDir = filepath.Dir(cleanBundle)
 			if rootDir == "" {
@@ -290,13 +299,54 @@ func (s *mcpServer) toolDefinitions() []map[string]any {
 		switch tool["name"] {
 		case "okf_search":
 			scope := properties["scope"].(map[string]any)
-			scope["enum"] = []string{"bundle", "project"}
-			scope["description"] = "仅搜索当前 MCP 服务绑定的知识库；省略时使用 bundle。"
+			scope["enum"] = []string{"project"}
+			scope["description"] = "仅搜索当前 MCP 服务绑定的知识库；省略或传 project。"
 		case "okf_show":
 			properties["concept_id"].(map[string]any)["description"] = "绑定知识库中的概念 ID；不接受跨库或跨层引用。"
 		}
 	}
 	return definitions
+}
+
+const (
+	progressWarnLines = 80
+	progressWarnBytes = 4096
+)
+
+func isProgressConcept(c *Concept) bool {
+	if c == nil {
+		return false
+	}
+	return strings.EqualFold(c.ID, "progress/current") || strings.EqualFold(strings.TrimSpace(c.Type), "Progress")
+}
+
+func progressBloatWarning(c *Concept) string {
+	if !isProgressConcept(c) {
+		return ""
+	}
+	trimmed := strings.TrimSpace(c.Body)
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Count(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n") + 1
+	byteLen := len(trimmed)
+	if lines > progressWarnLines || byteLen > progressWarnBytes {
+		return fmt.Sprintf(
+			"progress concept %q is getting large (%d lines, %d bytes); keep progress/current concise (~30-50 lines), archive older dated sections to progress/archive-YYYY-MM, and use okf_changes for recent history",
+			c.ID, lines, byteLen,
+		)
+	}
+	return ""
+}
+
+func combineWarnings(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
+	}
+	return strings.Join(nonEmpty, "; ")
 }
 
 func (s *mcpServer) resolveBundleDir(callParams mcpToolCallParams) (string, error) {
@@ -317,6 +367,17 @@ func (s *mcpServer) resolveBundleDir(callParams mcpToolCallParams) (string, erro
 	}
 
 	normTarget := strings.ReplaceAll(target, "\\", "/")
+
+	// 绑定单一知识库根目录时，调用方传入相对别名 "." 或与绑定目录同名的 "knowledge" 归并到绑定目录本身，
+	// 避免拼接出 <bundle>/knowledge 导致报错；任何包含路径分隔符、.. 或绝对外部路径仍严格走越界校验。
+	if s.bundleOnly && target != "" && !IsAbsPath(normTarget) {
+		cleanedRel := path.Clean(normTarget)
+		baseName := filepath.Base(filepath.Clean(s.bundleDir))
+		if cleanedRel == "." || (cleanedRel != ".." && !strings.Contains(cleanedRel, "/") && strings.EqualFold(cleanedRel, baseName)) {
+			target = s.bundleDir
+			normTarget = strings.ReplaceAll(target, "\\", "/")
+		}
+	}
 
 	// Confinement check: if s.rootDir is configured, target must stay within s.rootDir
 	if s.rootDir != "" {
@@ -489,8 +550,11 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 
 	b, err := LoadBundle(bundleDir)
 	if err != nil {
-		s.sendToolResult(req.ID, fmt.Sprintf("Failed to load bundle from %q: %v", bundleDir, err), nil, true)
-		return
+		// 绑定单一根目录时严格拒绝缺库，不静默回退到全局/系统层；独立未绑定服务保留上游多层回退。
+		if s.bundleOnly || (callParams.Name != "okf_search" && callParams.Name != "okf_show") {
+			s.sendToolResult(req.ID, fmt.Sprintf("Failed to load bundle from %q: %v", bundleDir, err), nil, true)
+			return
+		}
 	}
 
 	switch callParams.Name {
@@ -504,14 +568,6 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 		if err != nil {
 			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 			return
-		}
-		if s.bundleOnly {
-			scope = strings.ToLower(strings.TrimSpace(scope))
-			if scope != "" && scope != "bundle" && scope != "project" {
-				s.sendToolResult(req.ID, "Scope denied: this MCP server is restricted to its bound bundle", nil, true)
-				return
-			}
-			scope = "bundle"
 		}
 		forPath, err := getStringArg(callParams.Arguments, "for_path", 1000, false)
 		if err != nil {
@@ -545,29 +601,63 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 				limit = 100
 			}
 		}
-
-		vendorRoot := filepath.Join(".okf", "vendor")
-		if s.rootDir != "" {
-			cand := filepath.Join(s.rootDir, ".okf", "vendor")
-			if info, err := os.Stat(cand); err == nil && info.IsDir() {
-				vendorRoot = cand
+		withGitFreshness := false
+		if raw, exists := callParams.Arguments["with_git_freshness"]; exists && raw != nil {
+			v, ok := raw.(bool)
+			if !ok {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'with_git_freshness' must be a boolean", nil, true)
+				return
 			}
+			withGitFreshness = v
 		}
 
-		results, err := SearchLayered(LayeredSearchOptions{
-			BundleDir:  bundleDir,
-			VendorRoot: vendorRoot,
-			UserDir:    ResolveUserDir(),
-			SystemDir:  ResolveSystemDir(),
-			Scope:      scope,
-			SearchOpts: SearchOptions{
-				Query:       query,
-				TargetPath:  forPath,
-				Limit:       limit,
-				Filter:      filter,
-				StaleWithin: staleWithin,
-			},
-		})
+		searchOpts := SearchOptions{
+			Query:            query,
+			TargetPath:       forPath,
+			Limit:            limit,
+			Filter:           filter,
+			StaleWithin:      staleWithin,
+			WithGitFreshness: withGitFreshness,
+		}
+
+		var results []SearchResult
+		if s.bundleOnly {
+			normScope := strings.ToLower(strings.TrimSpace(scope))
+			if normScope != "" && normScope != "project" {
+				s.sendToolResult(req.ID, "Scope denied: this MCP server is restricted to its bound bundle; omit scope or pass 'project'", nil, true)
+				return
+			}
+			if !b.AllowedScope(ScopeProject) {
+				s.sendToolResult(req.ID, fmt.Sprintf("Search error: scope %q is disabled by bundle configuration in index.md (allowed: %s)", ScopeProject, formatAllowedScopes(b.Scopes)), nil, true)
+				return
+			}
+			// 复用已加载的 b，避免 SearchLayered 再次全量读盘。
+			results, err = b.SearchAdvanced(searchOpts)
+			if err == nil {
+				for i := range results {
+					results[i].Scope = ScopeProject
+					results[i].Priority = PriorityProject
+					results[i].Origin = "local"
+				}
+			}
+		} else {
+			vendorRoot := filepath.Join(".okf", "vendor")
+			if s.rootDir != "" {
+				cand := filepath.Join(s.rootDir, ".okf", "vendor")
+				if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+					vendorRoot = cand
+				}
+			}
+
+			results, err = SearchLayered(LayeredSearchOptions{
+				BundleDir:  bundleDir,
+				VendorRoot: vendorRoot,
+				UserDir:    ResolveUserDir(),
+				SystemDir:  ResolveSystemDir(),
+				Scope:      scope,
+				SearchOpts: searchOpts,
+			})
+		}
 		if err != nil {
 			s.sendToolResult(req.ID, fmt.Sprintf("Search error: %v", err), nil, true)
 			return
@@ -586,38 +676,90 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			return
 		}
 		conceptID = strings.TrimSpace(conceptID)
+		withGitFreshness := false
+		if raw, exists := callParams.Arguments["with_git_freshness"]; exists && raw != nil {
+			v, ok := raw.(bool)
+			if !ok {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'with_git_freshness' must be a boolean", nil, true)
+				return
+			}
+			withGitFreshness = v
+		}
+		maxLines := 0
+		if raw, exists := callParams.Arguments["max_lines"]; exists && raw != nil {
+			v, ok := raw.(float64)
+			if !ok || v < 1 || v != float64(int(v)) {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'max_lines' must be a positive integer", nil, true)
+				return
+			}
+			maxLines = int(v)
+		}
 
+		var res *ScopedConceptResult
 		if s.bundleOnly {
-			// 只从已经受根目录约束的库读取，不解析 user:/system:/vendor 等跨层引用。
+			// 只从已经受根目录约束的库读取，不解析 user:/system:/vendor 等跨层引用，并返回符合 v0.9 outputSchema 的结构。
 			if err := ValidateConceptID(conceptID); err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid concept ID: %v", err), nil, true)
 				return
 			}
-			c, found := b.Concepts[strings.TrimSuffix(conceptID, ".md")]
+			cleanID := strings.TrimSuffix(conceptID, ".md")
+			c, found := b.Concepts[cleanID]
 			if !found {
 				s.sendToolResult(req.ID, fmt.Sprintf("Concept %q not found in bound bundle", conceptID), nil, true)
 				return
 			}
-			resJSON, _ := json.Marshal(c)
-			s.sendToolResult(req.ID, string(resJSON), c, false)
-			return
-		}
+			var supersededFrom []string
+			if strings.EqualFold(c.Status, "deprecated") && strings.TrimSpace(c.SupersededBy) != "" {
+				if sr, srErr := b.ResolveSuperseded(c.ID); srErr == nil && sr != nil && sr.Forwarded && sr.Target != nil {
+					supersededFrom = sr.Chain[:len(sr.Chain)-1]
+					c = sr.Target
+				}
+			}
+			res = &ScopedConceptResult{
+				Concept:        c,
+				Bundle:         b,
+				BundleDir:      bundleDir,
+				Scope:          ScopeProject,
+				SupersededFrom: supersededFrom,
+				TrustTier:      TrustTier(c),
+				Staleness:      ResolveConceptStaleness(c, bundleDir, withGitFreshness),
+			}
+		} else {
+			vendorRoot := filepath.Join(".okf", "vendor")
+			if s.rootDir != "" {
+				cand := filepath.Join(s.rootDir, ".okf", "vendor")
+				if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+					vendorRoot = cand
+				}
+			}
 
-		vendorRoot := filepath.Join(".okf", "vendor")
-		if s.rootDir != "" {
-			cand := filepath.Join(s.rootDir, ".okf", "vendor")
-			if info, err := os.Stat(cand); err == nil && info.IsDir() {
-				vendorRoot = cand
+			res, err = ResolveScopedConcept(conceptID, bundleDir, vendorRoot, ResolveUserDir(), ResolveSystemDir())
+			if err != nil {
+				s.sendToolResult(req.ID, fmt.Sprintf("%v", err), nil, true)
+				return
+			}
+			if withGitFreshness {
+				res.Staleness = ResolveConceptStaleness(res.Concept, res.BundleDir, true)
 			}
 		}
 
-		res, err := ResolveScopedConcept(conceptID, bundleDir, vendorRoot, ResolveUserDir(), ResolveSystemDir())
-		if err != nil {
-			s.sendToolResult(req.ID, fmt.Sprintf("%v", err), nil, true)
-			return
+		if res.Concept != nil {
+			conceptCopy := *res.Concept
+			res.Warning = progressBloatWarning(&conceptCopy)
+			if maxLines > 0 {
+				normBody := strings.ReplaceAll(conceptCopy.Body, "\r\n", "\n")
+				bodyLines := strings.Split(normBody, "\n")
+				if len(bodyLines) > maxLines {
+					conceptCopy.Body = strings.Join(bodyLines[:maxLines], "\n") +
+						fmt.Sprintf("\n\n... [truncated: showing %d of %d lines; omit max_lines for full body or use okf_changes for recent history]\n", maxLines, len(bodyLines))
+					conceptCopy.RawContent = ""
+					res.Truncated = true
+				}
+			}
+			res.Concept = &conceptCopy
 		}
-		resJSON, _ := json.Marshal(res.Concept)
-		s.sendToolResult(req.ID, string(resJSON), res.Concept, false)
+		resJSON, _ := json.Marshal(res)
+		s.sendToolResult(req.ID, string(resJSON), res, false)
 
 	case "okf_validate":
 		strict := true
@@ -627,6 +769,15 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 		stale := false
 		if stVal, ok := callParams.Arguments["stale"].(bool); ok {
 			stale = stVal
+		}
+		driftGit := false
+		if raw, exists := callParams.Arguments["drift_git"]; exists && raw != nil {
+			v, ok := raw.(bool)
+			if !ok {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'drift_git' must be a boolean", nil, true)
+				return
+			}
+			driftGit = v
 		}
 		staleWithinStr, err := getStringArg(callParams.Arguments, "stale_within", 100, false)
 		if err != nil {
@@ -642,7 +793,7 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			}
 			staleWithin = d
 		}
-		res := Validate(b, ValidateOptions{Strict: strict, Drift: true, Stale: stale, StaleWithin: staleWithin})
+		res := Validate(b, ValidateOptions{Strict: strict, Drift: true, DriftGit: driftGit, Stale: stale, StaleWithin: staleWithin})
 		if res.Errors == nil {
 			res.Errors = []string{}
 		}
@@ -717,6 +868,27 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 				return
 			}
 		}
+		var staleAfter, staleWarning, logDetail string
+		if _, exists := callParams.Arguments["stale_after"]; exists {
+			rawStale, err := getStringArg(callParams.Arguments, "stale_after", 100, false)
+			if err != nil {
+				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+				return
+			}
+			if rawStale != "" {
+				staleAfter, staleWarning, err = ResolveStaleAfter(rawStale, time.Now().UTC())
+				if err != nil {
+					s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+					return
+				}
+				logDetail = fmt.Sprintf("set stale_after %s", staleAfter)
+			}
+		}
+		changeNote, err := getStringArg(callParams.Arguments, "change_note", 1000, false)
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+			return
+		}
 
 		cleanID := strings.TrimSuffix(conceptID, ".md")
 		c := &Concept{
@@ -728,25 +900,34 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			Body:        body,
 			Status:      status,
 			Tags:        tags,
+			StaleAfter:  staleAfter,
 		}
 
 		if err := SaveConcept(bundleDir, c, SaveOptions{
-			IsNew:     true,
-			AutoLog:   true,
-			AutoIndex: true,
-			Actor:     "agent/mcp",
+			IsNew:      true,
+			AutoLog:    true,
+			AutoIndex:  true,
+			Actor:      "agent/mcp",
+			ChangeNote: changeNote,
+			LogDetail:  logDetail,
 		}); err != nil {
 			s.sendToolResult(req.ID, fmt.Sprintf("Failed to save concept: %v", err), nil, true)
 			return
 		}
 
 		msg := fmt.Sprintf("Successfully created concept %s in %s", c.Path, bundleDir)
+		if staleWarning != "" {
+			msg += fmt.Sprintf(" (Warning: %s)", staleWarning)
+		}
 		structured := map[string]any{
 			"success":    true,
 			"concept_id": c.ID,
 			"path":       c.Path,
 			"bundle":     bundleDir,
 			"message":    msg,
+		}
+		if staleWarning != "" {
+			structured["warning"] = staleWarning
 		}
 		s.sendToolResult(req.ID, msg, structured, false)
 
@@ -762,16 +943,15 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			return
 		}
 		cleanID := strings.TrimSuffix(conceptID, ".md")
-		c, ok := b.Concepts[cleanID]
-		if !ok {
+		if _, ok := b.Concepts[cleanID]; !ok {
 			s.sendToolResult(req.ID, fmt.Sprintf("Concept '%s' not found in %s", cleanID, bundleDir), nil, true)
 			return
 		}
 
-		// Work on a copy to prevent in-memory concept corruption if validation or disk write fails
-		updated := *c
-		if _, exists := callParams.Arguments["type"]; exists {
-			conceptType, err := getStringArg(callParams.Arguments, "type", 1000, true)
+		_, hasType := callParams.Arguments["type"]
+		var conceptType string
+		if hasType {
+			conceptType, err = getStringArg(callParams.Arguments, "type", 1000, true)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
@@ -780,27 +960,30 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 				s.sendToolResult(req.ID, "Invalid type: concept type cannot be empty or whitespace", nil, true)
 				return
 			}
-			updated.Type = strings.TrimSpace(conceptType)
+			conceptType = strings.TrimSpace(conceptType)
 		}
-		if _, exists := callParams.Arguments["status"]; exists {
-			status, err := getMutationStatus(callParams.Arguments)
+		_, hasStatus := callParams.Arguments["status"]
+		var status string
+		if hasStatus {
+			status, err = getMutationStatus(callParams.Arguments)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
 			}
-			updated.Status = status
 		}
-		if _, exists := callParams.Arguments["tags"]; exists {
-			tags, err := getTagsArg(callParams.Arguments)
+		_, hasTags := callParams.Arguments["tags"]
+		var tags []string
+		if hasTags {
+			tags, err = getTagsArg(callParams.Arguments)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
 			}
-			updated.Tags = tags
 		}
-
-		if _, exists := callParams.Arguments["title"]; exists {
-			title, err := getStringArg(callParams.Arguments, "title", 1000, true)
+		_, hasTitle := callParams.Arguments["title"]
+		var title string
+		if hasTitle {
+			title, err = getStringArg(callParams.Arguments, "title", 1000, true)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
@@ -809,44 +992,111 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 				s.sendToolResult(req.ID, "Invalid title: concept title cannot be empty or whitespace", nil, true)
 				return
 			}
-			updated.Title = strings.TrimSpace(title)
+			title = strings.TrimSpace(title)
 		}
-		if _, exists := callParams.Arguments["description"]; exists {
-			desc, err := getStringArg(callParams.Arguments, "description", 1000, false)
+		_, hasDesc := callParams.Arguments["description"]
+		var desc string
+		if hasDesc {
+			desc, err = getStringArg(callParams.Arguments, "description", 1000, false)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
 			}
-			updated.Description = desc
 		}
-		if _, exists := callParams.Arguments["body"]; exists {
-			body, err := getStringArg(callParams.Arguments, "body", 1024*1024, false)
+		_, hasBody := callParams.Arguments["body"]
+		var body string
+		if hasBody {
+			body, err = getStringArg(callParams.Arguments, "body", 1024*1024, false)
 			if err != nil {
 				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 				return
 			}
-			updated.Body = body
+		}
+		_, hasStaleAfter := callParams.Arguments["stale_after"]
+		var staleAfter, staleWarning, logDetail string
+		if hasStaleAfter {
+			rawVal, ok := callParams.Arguments["stale_after"]
+			if rawVal == nil || !ok {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'stale_after' must be a string", nil, true)
+				return
+			}
+			rawStale, err := getStringArg(callParams.Arguments, "stale_after", 100, false)
+			if err != nil {
+				s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+				return
+			}
+			if rawStale == "" {
+				staleAfter = ""
+				logDetail = "cleared stale_after"
+			} else {
+				staleAfter, staleWarning, err = ResolveStaleAfter(rawStale, time.Now().UTC())
+				if err != nil {
+					s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+					return
+				}
+				logDetail = fmt.Sprintf("set stale_after %s", staleAfter)
+			}
+		}
+		changeNote, err := getStringArg(callParams.Arguments, "change_note", 1000, false)
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+			return
 		}
 
-		if err := SaveConcept(bundleDir, &updated, SaveOptions{
-			IsNew:     false,
-			AutoLog:   true,
-			AutoIndex: true,
-			Actor:     "agent/mcp",
-		}); err != nil {
+		updated, err := UpdateConcept(bundleDir, cleanID, SaveOptions{
+			IsNew:      false,
+			AutoLog:    true,
+			AutoIndex:  true,
+			Actor:      "agent/mcp",
+			ChangeNote: changeNote,
+			LogDetail:  logDetail,
+		}, func(c *Concept) error {
+			if hasType {
+				c.Type = conceptType
+			}
+			if hasStatus {
+				c.Status = status
+			}
+			if hasTags {
+				c.Tags = tags
+			}
+			if hasTitle {
+				c.Title = title
+			}
+			if hasDesc {
+				c.Description = desc
+			}
+			if hasBody {
+				c.Body = PreserveRelatedSectionIfOmitted(c.Body, body)
+			}
+			if hasStaleAfter {
+				c.StaleAfter = staleAfter
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, ErrConceptNotFound) {
+				s.sendToolResult(req.ID, fmt.Sprintf("Concept '%s' not found in %s", cleanID, bundleDir), nil, true)
+				return
+			}
 			s.sendToolResult(req.ID, fmt.Sprintf("Failed to update concept: %v", err), nil, true)
 			return
 		}
 
-		*c = updated
-
-		msg := fmt.Sprintf("Successfully updated concept %s in %s", c.Path, bundleDir)
+		combinedWarning := combineWarnings(staleWarning, progressBloatWarning(updated))
+		msg := fmt.Sprintf("Successfully updated concept %s in %s", updated.Path, bundleDir)
+		if combinedWarning != "" {
+			msg += fmt.Sprintf(" (Warning: %s)", combinedWarning)
+		}
 		structured := map[string]any{
 			"success":    true,
-			"concept_id": c.ID,
-			"path":       c.Path,
+			"concept_id": updated.ID,
+			"path":       updated.Path,
 			"bundle":     bundleDir,
 			"message":    msg,
+		}
+		if combinedWarning != "" {
+			structured["warning"] = combinedWarning
 		}
 		s.sendToolResult(req.ID, msg, structured, false)
 
@@ -866,8 +1116,17 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
 			return
 		}
+		changeNote, err := getStringArg(callParams.Arguments, "change_note", 1000, false)
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+			return
+		}
 
-		if err := RelateConcepts(bundleDir, srcID, tgtID, desc, "agent/mcp"); err != nil {
+		if err := RelateConceptsWithOptions(bundleDir, srcID, tgtID, desc, RelateOptions{
+			Actor:      "agent/mcp",
+			AutoLog:    true,
+			ChangeNote: changeNote,
+		}); err != nil {
 			s.sendToolResult(req.ID, fmt.Sprintf("Failed to relate concepts: %v", err), nil, true)
 			return
 		}
@@ -881,6 +1140,42 @@ func (s *mcpServer) handleToolCall(req jsonRPCRequest) {
 			"message":   msg,
 		}
 		s.sendToolResult(req.ID, msg, structured, false)
+
+	case "okf_changes":
+		since, err := getStringArg(callParams.Arguments, "since", 100, true)
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+			return
+		}
+		until, err := getStringArg(callParams.Arguments, "until", 100, false)
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Invalid arguments: %v", err), nil, true)
+			return
+		}
+		limit := defaultChangesLimit
+		if rawLimit, exists := callParams.Arguments["limit"]; exists && rawLimit != nil {
+			l, ok := rawLimit.(float64)
+			if !ok || l <= 0 {
+				s.sendToolResult(req.ID, "Invalid arguments: argument 'limit' must be a positive integer", nil, true)
+				return
+			}
+			limit = int(l)
+			if limit > maxChangesLimit {
+				limit = maxChangesLimit
+			}
+		}
+
+		res, err := QueryChanges(b, ChangesOptions{
+			Since: since,
+			Until: until,
+			Limit: limit,
+		})
+		if err != nil {
+			s.sendToolResult(req.ID, fmt.Sprintf("Changes query error: %v", err), nil, true)
+			return
+		}
+		resJSON, _ := json.Marshal(res)
+		s.sendToolResult(req.ID, string(resJSON), res, false)
 
 	default:
 		s.sendToolResult(req.ID, fmt.Sprintf("Unknown tool: %s", callParams.Name), nil, true)

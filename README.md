@@ -1,8 +1,8 @@
 # OKF Agent Memory 中文检索改造版
 
-这是 [OKF Agent Memory](https://github.com/okf-memory/okf-agent-memory) v0.6.1 的中文增强版（v0.6.1-cn.1）。项目保留 OKF 的 Markdown 数据格式、CLI 和 MCP 接口，在搜索层集成 `go-ego/gse`，让中文和中英文混合查询可以正常分词和召回。
+这是 [OKF Agent Memory](https://github.com/okf-memory/okf-agent-memory) v0.9.1 的中文增强版（v0.9.1-cn.1，OKF v0.3 规范，向下兼容 v0.2 知识库）。项目保留 OKF 的 Markdown 数据格式、CLI 和 MCP 接口，在搜索层集成 `go-ego/gse`，让中文和中英文混合查询可以正常分词和召回。
 
-> v0.6.1-cn.1 保留中文检索、显式初始化和双库隔离。更新内容及兼容性说明见 [发布说明](docs/releases/v0.6.1-cn.1.md)，历史验证见 [隔离测试报告](docs/project/UPGRADE_V061_ISOLATION_REPORT.md)。
+> v0.9.1-cn.1 保留中文检索、显式初始化和双库隔离，并新增并发写锁、`okf_changes`、写保护、关联段自动保留、分词缓存与 `progress/current` 超长提醒。更新内容及兼容性说明见 [发布说明](docs/releases/v0.9.1-cn.1.md)。
 
 ## 源码
 
@@ -18,9 +18,10 @@
 
 ## 主要改动
 
-- 基于上游 v0.6.1，新增知识包、多层检索、元数据过滤及搜索 / 同步修复；
-- 显式绑定根目录的 MCP 保持双库隔离，不允许跨层参数扩大读取范围；
-- 使用 gse 搜索模式处理中文分词；
+- 基于上游 v0.9.1，支持 OKF v0.3、跨进程并发写锁（`.okf-write.lock`）、`okf_changes` 变更查询、关键概念写保护、`stale_after` / `change_note`、Git 漂移检测及同步安全加固；
+- 显式绑定根目录的 MCP 保持双库隔离（仅允许本库 `project`），修复相对 `bundle: "knowledge"` 报错，拒绝跨层参数与 Windows Junction 越界；
+- `okf_update` 更新正文时自动保留原有 `# Related Concepts` 关联段；`okf_show` 支持 `max_lines` 按需截断，并对超长 `progress/current` 发出归档提醒；
+- 使用 gse 搜索模式处理中文分词，内置内存分词缓存、技术符号（`C++`/`C#`/`.NET`）保护与多词查询中文停用词过滤；
 - 保留显式 `okf_init()`、无参数 `okf init` 创建 `knowledge/` 和双库 wrapper；
 - 保留英文、数字和概念 ID 检索；
 - 分词器只初始化一次，避免每次查询重复加载词典；
@@ -194,7 +195,7 @@ args = ["C:\\Users\\<你>\\.config\\agent-memory\\mem-mcp.js", "--scope", "globa
 
 ## 验证状态
 
-本源码已合入上游 v0.6.1，并保留中文分词及项目库显式初始化。七个 MCP 工具均声明 object 类型 `outputSchema`，成功调用返回 `structuredContent`；错误调用使用 `isError`。测试结果以本次升级的本地验证为准。
+本源码已合入上游 v0.9.1，保留中文分词、显式初始化及双库硬隔离。八个 MCP 工具均声明 object 类型 `outputSchema`，成功调用返回 `structuredContent`；错误调用使用 `isError`。Linux CI 覆盖全量 Go 测试（含符号链接边界），Windows CI 覆盖 Windows 构建与真实双库 MCP 集成测试。
 
 ## 许可证
 

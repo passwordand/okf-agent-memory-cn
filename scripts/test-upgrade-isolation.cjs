@@ -8,9 +8,9 @@ const { spawnSync } = require('node:child_process');
 const binary = path.resolve(process.argv[2]);
 const legacy = path.resolve(process.argv[3]);
 const output = path.resolve(process.argv[4]);
-const expectedVersion = process.argv[5] || 'v0.6.1-cn.1';
+const expectedVersion = process.argv[5] || 'v0.9.1-cn.1';
 const workspace = path.resolve(__dirname, '..');
-const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'okf-v061-isolation-'));
+const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'okf-v091-isolation-'));
 const home = path.join(fixture, 'home');
 const project = path.join(fixture, 'project');
 const globalBundle = path.join(home, '.config', 'agent-memory', 'knowledge');
@@ -62,30 +62,36 @@ try {
   check('缺项目库可握手，搜索报错，不回退全局、不自动建库', () => {
     const rows = session('project', [{ method: 'initialize', params: {} }, { method: 'tools/list' }, call('okf_search', { query: '登录鉴权' })]);
     assert.equal(rows[0].serverInfo.version, expectedVersion);
-    assert.equal(rows[1].tools.length, 7);
-    assert.deepEqual(rows[1].tools.find(tool => tool.name === 'okf_search').inputSchema.properties.scope.enum, ['bundle', 'project']);
+    assert.equal(rows[1].tools.length, 8);
+    assert.deepEqual(rows[1].tools.find(tool => tool.name === 'okf_search').inputSchema.properties.scope.enum, ['project']);
     rejected(rows[2]);
     assert.equal(fs.existsSync(path.join(project, 'knowledge')), false);
   });
-  check('同一 MCP 会话显式初始化、中文写入、元数据修改、过滤与重复初始化', () => {
+  check('同一 MCP 会话显式初始化、中文写入、元数据修改、关联保留、变更查询与重复初始化', () => {
     const rows = session('project', [
       call('okf_init'),
-      call('okf_create', { concept_id: 'facts/shared', type: 'Fact', title: '项目约定', description: '登录鉴权隔离标记', tags: ['中文检索'], status: 'draft' }),
-      call('okf_update', { concept_id: 'facts/shared', type: 'Decision', status: 'stable', tags: ['中文检索', '鉴权'] }),
+      call('okf_create', { concept_id: 'facts/shared', type: 'Fact', title: '项目约定', description: '登录鉴权隔离标记', tags: ['中文检索'], status: 'draft', change_note: '初版建档' }),
+      call('okf_create', { concept_id: 'facts/peer', type: 'Fact', title: '关联条目', description: '用于验证关联保留', status: 'stable' }),
+      call('okf_relate', { source_id: 'facts/shared', target_id: 'facts/peer', description: '相互关联' }),
+      call('okf_update', { concept_id: 'facts/shared', type: 'Decision', status: 'stable', tags: ['中文检索', '鉴权'], body: '# 正文\n更新后的主体内容', stale_after: '30d', change_note: '升级为决策' }),
       call('okf_show', { concept_id: 'facts/shared' }),
-      call('okf_search', { query: '鉴权', filter: 'type=Decision,tags=中文检索' }),
+      call('okf_search', { query: '鉴权', filter: 'type=Decision,tags=中文检索', bundle: 'knowledge' }),
+      call('okf_changes', { since: '1d' }),
       call('okf_validate', { strict: true }),
       call('okf_init'),
     ]);
     rows.forEach(success);
     assert.equal(rows[0].structuredContent.status, 'created');
-    assert.equal(rows[3].structuredContent.type, 'Decision');
-    assert.equal(rows[3].structuredContent.status, 'stable');
-    assert.deepEqual(rows[3].structuredContent.tags, ['中文检索', '鉴权']);
-    assert.equal(rows[4].structuredContent.results[0].title, '项目约定');
-    assert.equal(rows[5].structuredContent.errors.length, 0);
-    assert.equal(rows[5].structuredContent.warnings.length, 0);
-    assert.equal(rows[6].structuredContent.status, 'already_initialized');
+    assert.equal(rows[5].structuredContent.type, 'Decision');
+    assert.equal(rows[5].structuredContent.status, 'stable');
+    assert.equal(rows[5].structuredContent.scope, 'project');
+    assert.deepEqual(rows[5].structuredContent.tags, ['中文检索', '鉴权']);
+    assert.match(rows[5].structuredContent.body, /peer\.md/);
+    assert.equal(rows[6].structuredContent.results[0].title, '项目约定');
+    assert.ok(rows[7].structuredContent.total >= 2);
+    assert.equal(rows[8].structuredContent.errors.length, 0);
+    assert.equal(rows[8].structuredContent.warnings.length, 0);
+    assert.equal(rows[9].structuredContent.status, 'already_initialized');
   });
   for (const [scope, title] of [['project', '项目约定'], ['global', '全局约定']]) {
     check(`${scope} 独立服务默认检索仅返回本库`, () => {
@@ -94,13 +100,15 @@ try {
       assert.equal(data.results.length, 1);
       assert.equal(data.results[0].title, title);
       assert.equal(success(rows[1]).title, title);
+      assert.equal(success(rows[1]).scope, 'project');
     });
     check(`${scope} 拒绝跨层搜索、URI 与越界 bundle 读写`, () => {
       const outside = scope === 'project' ? globalBundle : path.join(project, 'knowledge');
-      const requests = ['all', 'user', 'system', 'vendor'].map(layer => call('okf_search', { query: '登录鉴权', scope: layer }));
+      const requests = ['all', 'bundle', 'user', 'system', 'vendor'].map(layer => call('okf_search', { query: '登录鉴权', scope: layer }));
       requests.push(...['user:facts/shared', 'system:facts/shared', 'okf://user/facts/shared', '@external/facts/shared'].map(id => call('okf_show', { concept_id: id })));
       requests.push(call('okf_show', { concept_id: 'facts/shared', bundle: outside }));
       requests.push(call('okf_update', { concept_id: 'facts/shared', bundle: outside, title: '不应写入' }));
+      requests.push(call('okf_changes', { since: '1d', bundle: outside }));
       requests.push(call('okf_init', { bundle: outside }));
       session(scope, requests).forEach(rejected);
     });
@@ -113,7 +121,9 @@ try {
     assert.deepEqual(concept.tags, ['中文检索', '鉴权']);
     const results = JSON.parse(cli(legacy, ['search', '鉴权', bundle, '--json']));
     assert.equal(results[0].concept_id, 'facts/shared');
-    cli(legacy, ['validate', bundle, '--strict', '--drift']);
+    // 新版在旧版 v0.2 库写入后，旧版仍可通过严格校验。
+    cli(binary, ['update', 'facts/shared', globalBundle, '--desc', '登录鉴权隔离标记（新版更新）']);
+    cli(legacy, ['validate', globalBundle, '--strict', '--drift']);
   });
   check('列表字段过滤与更新后仍为数组', () => {
     const bundle = path.join(project, 'knowledge');
@@ -163,7 +173,7 @@ try {
   console.log(JSON.stringify({ passed: report.passed, checks: report.checks.length, output }));
   // 仅清理本次新建且已校验的临时目录。
   const resolved = fs.realpathSync(fixture);
-  if (path.dirname(resolved) === fs.realpathSync.native(os.tmpdir()) && path.basename(resolved).startsWith('okf-v061-isolation-')) {
+  if (path.dirname(resolved) === fs.realpathSync.native(os.tmpdir()) && path.basename(resolved).startsWith('okf-v091-isolation-')) {
     fs.rmSync(resolved, { recursive: true, force: true });
   }
 }

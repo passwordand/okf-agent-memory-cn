@@ -8,6 +8,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  test-linux:
+    name: Linux full test suite (incl. symlink boundaries)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check format and static analysis
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go'))
+          if [ -n "$unformatted" ]; then
+            echo "Go formatting required: $unformatted"
+            exit 1
+          fi
+          go vet ./...
+      - name: Run full Go tests
+        run: go test ./...
+
   check:
     name: Windows build and compatibility
     runs-on: windows-latest
@@ -33,8 +53,9 @@ jobs:
         run: |
           go build -ldflags "-X main.Version=ci" -o bin/okf.exe ./cmd/okf
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # 两项测试需要文件符号链接权限；junction 边界由真实 MCP 集成测试覆盖。
-          go test ./... -skip '^(TestCLIAgentsLint|TestCreateAndCheckToolSymlinks)$'
+          # 非提权 Windows runner 缺少创建文件符号链接权限，相关用例由 test-linux 全量覆盖；junction 边界由真实 MCP 集成测试覆盖。
+          $skip = '^(TestCLIAgentsLint|TestCreateAndCheckToolSymlinks|TestBootstrap|TestCmdPull_RefusesInstallThroughVendorSymlink|TestCmdPull_ForceRollbackRefusesDeletingThroughVendorSymlink|TestCmdPull_RefusesVendorRootOutsideWorkspace|TestCmdPull_ForceReinstallNeverWritesThroughPreexistingSymlink|TestDownloadAndExtract_RefusesWritingThroughPreexistingSymlink|TestDownloadAndExtract_LegitimateLayoutsStillExtract|TestResolveVendorDir|TestRemoveVendorDir|TestStaging|TestSyncState.*|TestEngine_PullRefuses.*|TestEngine_PullWritesLegitimateInBundlePaths|TestEngine_PushRefusesSyncStateOutsideBundle)$|TestResolveScopedConceptBareIDFallback/broken_project_bundle_is_not_a_miss'
+          go test ./... -skip $skip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node --test examples/dual-mcp/mem-mcp.test.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -42,7 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.4.3-cn.1 --repo $env:GITHUB_REPOSITORY --pattern okf-windows-amd64.exe --dir dist/legacy
+          gh release download v0.6.1-cn.1 --repo $env:GITHUB_REPOSITORY --pattern okf-windows-amd64.exe --dir dist/legacy
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test-upgrade-isolation.cjs bin/okf.exe dist/legacy/okf-windows-amd64.exe dist/upgrade-compatibility.json ci
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

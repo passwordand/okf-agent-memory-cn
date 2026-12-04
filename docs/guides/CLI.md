@@ -26,16 +26,17 @@ okf <command> [arguments] [flags]
 Audits an OKF bundle for structural conformance, graph health, provenance integrity, and lifecycle status.
 
 ```bash
-okf validate [bundle-path] [--strict] [--stale] [--drift] [--json]
+okf validate [bundle-path] [--strict] [--stale] [--drift] [--drift-git] [--json]
 ```
 
 * **Arguments**:
   * `bundle-path` (optional, default: `./knowledge` or `.`): Path to the OKF bundle root directory.
 * **Flags**:
-  * `--strict`: Fails the producer gate on broken links, orphans, superseded verifications, and schema discrepancies.
+  * `--strict`: Fails the producer gate on broken links, orphans, superseded verifications, protected concepts (`x-okf-memory-protected: true`) lacking human provenance, and schema discrepancies.
   * `--stale`: Fails the producer gate if any concept has reached or passed its `stale_after` date.
   * `--stale-within <duration>`: Fails the producer gate if any concept will expire within the given relative horizon (e.g. `14d`, `2w`, `3m`).
   * `--drift`: Checks whether concept listings in index files differ from concept descriptions, and verifies that `code_refs` point to valid source paths.
+  * `--drift-git`: Detects relative code drift by warning when files matched by a concept's `code_refs` have newer Git commits than the concept's own `last_touched_at` timestamp. Untouched stable modules are never flagged, and non-Git environments succeed gracefully without error.
   * `--json`: Emits machine-readable JSON diagnostics.
 * **Exit Codes**:
   * `0`: Valid & conformant (producer gate passed).
@@ -66,10 +67,11 @@ Searches concepts using fast in-memory BM25 scoring across titles, descriptions,
 
 ```bash
 okf search [query] [bundle-path] \
-  [--scope <all|project|bundle|vendor|user|system>] \
+  [--scope <all|project|vendor|user|system>] \
   [--for-path <file-or-dir>] \
   [--filter <predicate>] \
   [--stale-within <duration>] \
+  [--with-git-freshness] \
   [--limit <N>] \
   [--json]
 ```
@@ -80,7 +82,7 @@ okf search [query] [bundle-path] \
 * **Flags**:
   * `--scope <layer>` (default: `all`): Filter search to a specific memory layer:
     * `all`: Queries across Project, Vendor, User, and System layers with hierarchical shadowing and priority ranking.
-    * `project` (alias `bundle`): Searches only the local project memory (`./knowledge/`).
+    * `project`: Searches only the local project memory (`./knowledge/`).
     * `vendor`: Searches only installed external vendor bundles in `.okf/vendor/`.
     * `user`: Searches only personal developer memory in `~/.okf/` (or `$OKF_USER_DIR`).
     * `system`: Searches only enterprise/system memory in `/etc/okf/` (or `$OKF_SYSTEM_DIR`).
@@ -93,8 +95,9 @@ okf search [query] [bundle-path] \
     * `--filter "tags=ci,tags=ui"` (a comma starts a new clause, so repeat the key to require several tags; concepts must have all of them. `tags=ci,ui` is rejected because `ui` is not a clause. There is no OR operator.)
     * `--filter "topics=retrieval"` (any list-valued field, built-in or custom, matches when it contains the value; `topics!=retrieval` matches when it does not, and `topics=null` matches an empty list)
   * `--stale-within <duration>`: Filters concepts that are already stale or will expire within relative horizon (e.g. `14d`, `2w`, `3m`).
+  * `--with-git-freshness`: Enriches each result's computed `staleness` object (`last_touched_at`, `commit`, `provider: "git"`) using a single batched `git log` over the bundle directory. Without this flag, `staleness` is derived cheaply from frontmatter `generated.at` (or file mtime) with `provider: "frontmatter"` and zero subprocess forks. Falls back cleanly to frontmatter outside Git.
   * `--limit <N>` (default: `10`): Maximum results to return.
-  * `--json`: Outputs machine-readable JSON array of matching concepts with governance tiers and matched fields.
+  * `--json`: Outputs machine-readable JSON array of matching concepts with governance tiers, computed `trust_tier`, `staleness`, and matched fields.
 
 #### Multi-Scope Priority Ranking & Shadowing
 
@@ -102,6 +105,7 @@ When searching with `--scope all`:
 1. **Precedence Ranking**: Results are grouped by layer priority before BM25 score:
    - **`project`** (Priority 100) > **`vendor`** (Priority 70) > **`user`** (Priority 50) > **`system`** (Priority 10).
 2. **Shadowing**: A concept in a higher layer strictly shadows identical concept IDs in lower layers (e.g. local `decisions/auth` overrides `@bundle/decisions/auth` or `user:decisions/auth`).
+3. **Bundle Scope Isolation (`scopes` in `knowledge/index.md`)**: A bundle's root `index.md` frontmatter may declare `scopes: [project, vendor]` (or any non-empty subset of `project`, `vendor`, `user`, `system`) to restrict which memory layers are active for that workspace. Disabled scopes are skipped under `--scope all` and bare-ID `okf show` fallback, and rejected with an error if queried explicitly. Empty (`scopes: []`) or non-canonical values fail validation immediately.
 
 #### Governance Badges & Authority Ranking
 
@@ -132,19 +136,22 @@ Found 2 matching concept(s) governing 'pkg/okf/types.go' in 'knowledge':
 Displays the full metadata, trust provenance, graph connections (inbound/outbound), and markdown body of a concept. Supports local concepts, external vendor packages, user memory, and system memory.
 
 ```bash
-okf show <concept-id> [bundle-path] [--json] [--raw]
+okf show <concept-id> [bundle-path] [--with-git-freshness] [--json] [--raw]
 ```
 
 * **Arguments**:
   * `concept-id` (required): Unique concept identifier or scoped reference:
-    * **Local Project Concept**: `decisions/auth` or `architecture/layers`
+    * **Bare Concept ID**: `decisions/auth` or `architecture/layers`. Searches project, user, then system memory and returns the first match.
     * **Vendor Concept**: `@<bundle-id>/<concept-id>` (e.g. `@nextjs-15/decisions/routing` or `@peter/django-rules/decisions/auth`)
     * **User Concept**: `user:<concept-id>` (e.g. `user:guidelines/style`)
     * **System Concept**: `system:<concept-id>` (e.g. `system:corp/policies`)
-    * **Canonical URN**: `okf://@nextjs-15/decisions/routing`, `okf://user/...`, `okf://system/...`
+    * **Canonical URN**: `okf://project/decisions/auth`, `okf://@nextjs-15/decisions/routing`, `okf://user/...`, `okf://system/...`
 * **Flags**:
+  * `--with-git-freshness`: Enriches the computed `staleness` metadata (`last_touched_at`, `commit`, `provider: "git"`) from Git history, falling back cleanly to frontmatter outside Git.
   * `--raw`: Emits the exact raw markdown file as stored on disk.
-  * `--json`: Emits complete structured concept object.
+  * `--json`: Emits the complete structured concept object, including the resolved `scope`, computed `trust_tier`, and `staleness`.
+
+Human-readable output also includes the resolved scope. Explicit scopes never use fallback. Vendor concepts require an explicit reference.
 
 ---
 
@@ -160,6 +167,8 @@ okf create <concept-id> [bundle-path] \
   [--body "<Markdown body>"] \
   [--status draft|stable|deprecated] \
   [--tags "tag1,tag2"] \
+  [--stale-after <YYYY-MM-DD|timestamp|duration>] \
+  [--change-note "<Note>"] \
   [--actor "agent/<model>"] \
   [--no-log] \
   [--no-index] \
@@ -173,6 +182,8 @@ okf create <concept-id> [bundle-path] \
   * `--body`: Markdown content following frontmatter.
   * `--status`: Lifecycle status (`draft`, `stable`, or `deprecated`; default `stable`).
   * `--tags`: Comma-separated list of tags.
+  * `--stale-after`: Optional review deadline as `YYYY-MM-DD`, ISO 8601 timestamp (normalized to UTC date), or relative duration (`14d`, `2w`, `3m`, `90d`). Always persisted as `YYYY-MM-DD`. Dates in the past succeed with a warning.
+  * `--change-note`: Optional short note persisted in `log.md`.
   * `--actor`: Author string (default: `agent/cli`). An actor that is not human (`human`, `human:*`, `human/*`) cannot add human `verified` entries.
   * `--no-log`: Skips appending an entry to `log.md`.
   * `--no-index`: Skips updating the parent `index.md` listing.
@@ -191,7 +202,10 @@ okf update <concept-id> [bundle-path] \
   [--type <Type>] \
   [--status draft|stable|deprecated] \
   [--tags "tag1,tag2"] \
+  [--stale-after <YYYY-MM-DD|timestamp|duration|"">] \
+  [--change-note "<Note>"] \
   [--actor "agent/<model>"] \
+  [--allow-protected] \
   [--no-log] \
   [--no-index] \
   [--json]
@@ -204,12 +218,15 @@ okf update <concept-id> [bundle-path] \
   * `--type`: Updated non-empty concept type.
   * `--status`: Updated lifecycle status (`draft`, `stable`, or `deprecated`).
   * `--tags`: Replacement comma-separated tags (pass `--tags ""` to clear tags).
-  * `--actor`: Author provenance identifier (default: `agent/cli`). An actor that is not human (`human`, `human:*`, `human/*`) can keep existing human `verified` entries but cannot add or change them.
+  * `--stale-after`: Updated review deadline (`YYYY-MM-DD`, ISO 8601 timestamp, or relative duration such as `90d`). Pass `--stale-after ""` to remove the key; omit it to retain the existing value. Dates in the past succeed with a warning.
+  * `--change-note`: Optional short note persisted in `log.md`.
+  * `--actor`: Author provenance identifier (default: `agent/cli`). An actor that is not human (`human`, `human:*`, `human/*`) can keep existing human `verified` entries but cannot add or change them, cannot modify concepts declaring `x-okf-memory-protected: true`, and cannot downgrade or clear `governance: hold`.
+  * `--allow-protected`: Human operator CLI override permitting updates to write-protected concepts (`x-okf-memory-protected: true`) or downgrading `governance: hold`. Never exposed via MCP.
   * `--no-log`: Skips appending an entry to `log.md`.
   * `--no-index`: Skips updating the parent `index.md` listing.
   * `--json`: Emit machine-readable JSON result.
 
-Only supplied flags change the existing concept. `--type` requires a non-empty value, `--status` accepts only `draft`, `stable`, or `deprecated`, and `--tags` replaces the current tags after trimming each comma-separated value. Pass `--tags ""` to clear all tags; omit it to retain them.
+Only supplied flags change the existing concept. `--type` requires a non-empty value, `--status` accepts only `draft`, `stable`, or `deprecated`, `--tags` replaces the current tags after trimming each comma-separated value, and `--stale-after` records `set stale_after <date>` or `cleared stale_after` in `log.md`. Pass `--tags ""` or `--stale-after ""` to clear them; omit them to retain existing values.
 
 ---
 
@@ -218,12 +235,40 @@ Only supplied flags change the existing concept. `--type` requires a non-empty v
 Adds a relative markdown link between two concepts, preventing link fragmentation and orphans.
 
 ```bash
-okf relate <source-id> <target-id> [bundle-path] [--desc "<context>"] [--actor <actor>] [--json]
+okf relate <source-id> <target-id> [bundle-path] [--desc "<context>"] [--change-note "<note>"] [--actor <actor>] [--no-log] [--json]
 ```
 
 * **Example**:
   ```bash
   okf relate architecture/tooling architecture/layers knowledge --desc "Tooling implements the 5-layer architecture"
+  ```
+
+---
+
+### 6b. `changes`
+
+Queries concepts created, updated, related, deprecated, or deleted within a time range by combining `log.md` history with bundle concept metadata. Works in non-git bundles and supports legacy date-only `log.md` files.
+
+```bash
+okf changes [bundle-path] --since <date|duration> [--until <date|duration>] [--limit <N>] [--json]
+```
+
+* **Arguments**:
+  * `bundle-path` (optional, default: `./knowledge` or `.`).
+* **Flags**:
+  * `--since <value>` (required): Start of time range (inclusive) as `YYYY-MM-DD`, ISO 8601 timestamp, or relative duration (`1d`, `2w`, `3m`, `48h`).
+  * `--until <value>` (optional, default: now): End of time range (inclusive) in the same formats.
+  * `--limit <N>` (default: `50`, max: `500`): Maximum number of concepts to return (newest first).
+  * `--json`: Emits the exact same structured JSON object as MCP `okf_changes`.
+* **Exit Codes**:
+  * `0`: Success.
+  * `1`: Missing or invalid flags/arguments.
+  * `2`: Bundle load failure.
+
+* **Example**:
+  ```bash
+  okf changes knowledge --since 7d --json
+  okf changes --since 2026-11-01 --until 2026-11-07
   ```
 
 ---
@@ -248,6 +293,7 @@ okf bootstrap [target-dir] \
   [--overwrite-agents-md] \
   [--no-skill] \
   [--no-agents-md] \
+  [--no-symlinks] \
   [--no-makefile] \
   [--no-bundle]
 ```
@@ -257,6 +303,7 @@ okf bootstrap [target-dir] \
   * `--overwrite-agents-md`: Overwrite existing `AGENTS.md` instead of non-destructive smart-appending delimited section.
   * `--no-skill`: Skip installing `.agents/skills/okf-memory/`.
   * `--no-agents-md`: Skip creating/updating `AGENTS.md`.
+  * `--no-symlinks`: Skip creating SSoT tool symlinks (`CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`).
   * `--no-makefile`: Skip installing convenience `Makefile`.
   * `--no-bundle`: Skip initializing `knowledge/` scaffold.
 
@@ -276,10 +323,11 @@ okf mcp [bundle-path]
 | :--- | :--- | :--- |
 | `okf_search` | `query` (string, opt), `for_path` (string, opt), `limit` (int) | Query memory corpus via BM25 ranking, or find concepts governing a file via `code_refs`. |
 | `okf_show` | `concept_id` (string) | Fetch concept frontmatter, body, and graph links. |
-| `okf_create` | `concept_id`, `type`, `title`, `description`, `body`, `status`, `tags` | Create concept with automatic index & log bookkeeping; status defaults to `stable`. |
-| `okf_update` | `concept_id`, `type`, `status`, `tags`, `title`, `description`, `body` | Update only supplied fields and record in log.md; empty `tags` array clears tags. |
-| `okf_relate` | `source_id`, `target_id`, `description` | Link two concepts together. |
-| `okf_validate` | `strict` (bool), `drift` (bool) | Verify bundle conformance. |
+| `okf_changes` | `since` (string), `until` (string, opt), `limit` (int, opt), `bundle` (string, opt) | Query concepts created, updated, related, deprecated, or deleted in a time range. |
+| `okf_create` | `concept_id`, `type`, `title`, `description`, `body`, `status`, `tags`, `stale_after`, `change_note` | Create concept with automatic index & log bookkeeping; status defaults to `stable`. |
+| `okf_update` | `concept_id`, `type`, `status`, `tags`, `title`, `description`, `body`, `stale_after`, `change_note` | Update only supplied fields and record in log.md; empty `tags` array clears tags; empty `stale_after` clears review date. |
+| `okf_relate` | `source_id`, `target_id`, `description`, `change_note` | Link two concepts together. |
+| `okf_validate` | `strict` (bool), `stale` (bool), `stale_within` (string) | Verify bundle conformance. |
 
 MCP `tags` is an array of strings (max 50 chars per tag), such as `["auth", "security"]`. Both MCP tools accept lifecycle statuses `draft`, `stable`, and `deprecated`; updating with no `status` retains the existing value.
 
@@ -330,6 +378,8 @@ okf hub pull [bundle-path] [-hub <url>] [-auth-token <token>] [-password <pass>]
 ##### D. `sync`
 Performs a full two-way synchronization cycle (Pull + Push). If an HTTP 409 conflict occurs (concurrent updates), the 3-way reconcile engine automatically fast-forwards disjoint changes or preserves conflicting files locally as `<file>.conflict-local.md` without data loss.
 
+Bookkeeping files are merged semantically instead of colliding: `log.md` entries are unioned, and each `index.md` is merged per listing (one `* [Title](file.md)` line per concept), so devices that add, update, or remove different concepts in the same folder converge cleanly. An index only falls back to a `.conflict-local.md` copy when both sides edited its non-listing text (headings or prose) differently; when both edited the same listing, the remote listing wins.
+
 ```bash
 okf hub sync [bundle-path] [-hub <url>] [-auth-token <token>] [-password <pass>] [-secret-key <key>] [-message <msg>]
 ```
@@ -348,13 +398,14 @@ okf hub serve [-port 8080] [-storage <dir>]
 Pulls and installs an external knowledge bundle into `.okf/vendor/<bundle-id>/` and updates `okf.lock`. If invoked without arguments, restores all bundles declared in `okf.lock`.
 
 ```bash
-okf pull [<bundle-id|git-url>] [--registry <url>] [--force]
+okf pull [<bundle-id|git-url>] [--registry <url>] [--min-score <N>] [--force]
 ```
 
 * **Arguments**:
   * `[<bundle-id|git-url>]`: Optional bundle ID (e.g. `nextjs-15`, `peter/django-5-rules`) or Git URL (e.g. `github.com/acme/agent-rules@v1.0.0`). When omitted, restores all bundles recorded in `okf.lock`.
 * **Flags**:
   * `--registry <url>`: Override default registry endpoint (default: `https://registry.okf-memory.dev`).
+  * `--min-score <N>`: Gate minimum bundle quality score (0–100; aborts installation and rolls back if score is below threshold).
   * `--force`: Overwrite existing vendor installation if already installed.
 
 ---
@@ -364,11 +415,12 @@ okf pull [<bundle-id|git-url>] [--registry <url>] [--force]
 Restores and verifies all vendor bundles declared in `okf.lock` into `.okf/vendor/<bundle-id>/`. Skips already installed bundles unless `--force` is specified.
 
 ```bash
-okf restore [--registry <url>] [--force]
+okf restore [--registry <url>] [--min-score <N>] [--force]
 ```
 
 * **Flags**:
   * `--registry <url>`: Override default registry endpoint (default: `https://registry.okf-memory.dev`).
+  * `--min-score <N>`: Gate minimum bundle quality score (0–100; aborts restoration if any bundle score is below threshold).
   * `--force`: Reinstall all bundles even if already present in `.okf/vendor/`.
 
 ---
@@ -398,7 +450,8 @@ OKF Agent Memory organizes knowledge across four deterministic memory scopes. Hi
 #### Resolution & Disambiguation Rules:
 1. **Local vs. Vendor Disambiguation:**
    - Identifiers with leading `@` (e.g. `@nextjs-15/decisions/routing`) strictly resolve to `.okf/vendor/`.
-   - Identifiers without `@` (e.g. `nextjs-15/decisions/routing` or `decisions/auth`) strictly resolve to the local project bundle (`knowledge/`).
+   - Bare IDs passed to `show` or `okf_show` search project, user, then system memory. Vendor bundles are excluded.
+   - Relative Markdown links remain local to their bundle. Use `okf://project/<concept-id>` to restrict `show` to project memory.
 2. **User & System URN Shorthands:**
    - `user:<path>` maps to `~/.okf/<path>` (or `$OKF_USER_DIR`).
    - `system:<path>` maps to `/etc/okf/<path>` (or `$OKF_SYSTEM_DIR`).
@@ -408,12 +461,12 @@ OKF Agent Memory organizes knowledge across four deterministic memory scopes. Hi
 
 
 
-## 中文版隔离兼容行为（v0.6.1-cn.1）
+## 中文版隔离兼容行为（v0.9.1-cn.1）
 
-- 保留 `gse` 中文分词、嵌入词典和显式 `okf_init()`。
-- 无参数 `okf init` 创建 `./knowledge/`；`okf init .` 显式创建根目录库。
+- 保留 `gse` 中文分词、嵌入词典（含内存分词缓存、技术符号 `C++`/`C#`/`.NET` 保护、多词查询中文停用词过滤）与显式 `okf_init()`。
+- 无参数 `okf init` 创建 `./knowledge/`（默认 `okf_version: "0.3"`，重复初始化兼容已有 `0.2`/`0.3` 知识库）；`okf init .` 显式创建根目录库。
 - 项目缺库时 MCP 仍可握手；普通查询报错，不自动建库或回退其他记忆层。
-- 设置 `OKF_MCP_ROOT` 后，MCP 查询限制在绑定根目录内：搜索仅接受省略 scope、`bundle` 或 `project`；`okf_show` 仅接受本库概念 ID。
-- 现有双库 wrapper 已设置 `OKF_MCP_ROOT`，不需要改动路径和客户端配置。
-- 不设置 `OKF_MCP_ROOT` 的独立 MCP 保留多层能力，但仍要求启动时绑定的库可加载。CLI 多层检索和知识包管理保留上游行为。
-- 正式版以 Windows 核心使用为验证范围，见 [发布说明](../releases/v0.6.1-cn.1.md)。
+- 设置 `OKF_MCP_ROOT` 后，MCP 查询限制在绑定根目录内：搜索仅接受省略 `scope` 或 `project`（`bundle` 别名已随上游 v0.8.0 移除）；传入与绑定目录同名的相对 `bundle`（如 `knowledge` 或 `.`）会自动归并到当前绑定库；`okf_show` 返回含 `scope` / `trust_tier` / `staleness` 的结构化记录，且拒绝跨层引用。
+- `okf_update` / `okf update --body` 在新正文未显式包含 `Related Concepts` 章节时，自动保留原有关联段；`okf_show` 新增可选 `max_lines` 截断参数，`progress/current` 超过 80 行或 4 KB 时自动附带非致命归档建议 `warning`。
+- 不设置 `OKF_MCP_ROOT` 的独立 MCP 保留上游多层能力；CLI 多层检索与知识包管理保留上游行为。
+- 详细变更与兼容性说明见 [发布说明](../releases/v0.9.1-cn.1.md)。

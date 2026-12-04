@@ -1,3 +1,6 @@
+## 2026-12-04
+* **Update** [2026-12-04T10:08:24Z]: Updated concept `progress/current.md`. — 升级至 v0.9.1-cn.1 并记录本地验证与部署结果
+
 ## 2026-10-15
 * **Update**: Updated concept `progress/current.md`.
 

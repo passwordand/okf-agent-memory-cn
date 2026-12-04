@@ -28,13 +28,17 @@ Arguments:
 Flags:
   --strict               Gate connectivity warnings, broken links, orphans, and trust gaps as errors
   --drift                Check descriptions and code_refs for drift between index.md and concepts
+  --drift-git            Warn when code_refs files have newer Git commits than the concept (no-op outside Git)
   --stale                Gate expired review dates (stale_after) as errors
   --stale-within <dur>   Gate concepts becoming stale within relative duration (e.g. '14d', '2w', '3m')
   --agents               Validate AGENTS.md against AAG rules (AAG-001 to AAG-005) and SSoT tool symlinks
+  --scorecard            Compute bundle quality scorecard (maintenance, stewardship, integrity)
+  --min-score <N>        Gate minimum quality score threshold (0-100; fails if score < N)
   --json                 Output validation results as structured JSON
 
 Examples:
   okf validate knowledge --strict --drift
+  okf validate knowledge --drift-git
   okf validate --agents --strict .
   okf validate knowledge --stale-within 14d
   okf validate knowledge --json
@@ -49,9 +53,12 @@ func cmdValidate(args []string) {
 	fs := flag.NewFlagSet("validate", flag.ExitOnError)
 	strict := fs.Bool("strict", false, "Fail on broken links, orphans, and provenance gaps")
 	drift := fs.Bool("drift", false, "Check for drift between index.md and concept descriptions")
+	driftGit := fs.Bool("drift-git", false, "Warn when code_refs files have newer Git commits than the concept")
 	stale := fs.Bool("stale", false, "Fail if any concepts are stale (past stale_after)")
 	staleWithinStr := fs.String("stale-within", "", "Gate concepts becoming stale within relative duration (e.g. '14d', '2w')")
 	agents := fs.Bool("agents", false, "Validate AGENTS.md against AAG rules and SSoT tool symlinks")
+	scorecard := fs.Bool("scorecard", false, "Compute bundle quality scorecard")
+	minScore := fs.Int("min-score", 0, "Gate minimum quality score threshold (0-100)")
 	jsonOut := fs.Bool("json", false, "Output results as JSON")
 
 	bundleDir, flagArgs := defaultBundle(args)
@@ -95,8 +102,11 @@ func cmdValidate(args []string) {
 	res := okf.Validate(b, okf.ValidateOptions{
 		Strict:      *strict,
 		Drift:       *drift,
+		DriftGit:    *driftGit,
 		Stale:       *stale,
 		StaleWithin: staleWithin,
+		Scorecard:   *scorecard || *minScore > 0,
+		MinScore:    *minScore,
 	})
 
 	if *jsonOut {
@@ -163,19 +173,24 @@ func printValidationOutput(w io.Writer, res *okf.ValidationResult, bundleDir str
 	if stale {
 		flagSummary += " [--stale]"
 	}
+
 	if len(staleWithinOpt) > 0 && staleWithinOpt[0] != "" {
 		flagSummary += fmt.Sprintf(" [--stale-within %s]", staleWithinOpt[0])
 	}
 
 	gateCount := len(res.GateFindings) + len(res.BrokenLinks) + len(res.Orphans)
 	warnCount := len(res.Warnings)
+	specLabel := "v0.3"
+	if res.DeclaredVer != "" {
+		specLabel = "v" + res.DeclaredVer
+	}
 	if strict {
-		p("\nOKF v0.2 check of \"%s\" (%s): %d concept(s), %d error(s), %d gate finding(s), %d warning(s); %d broken link(s), %d orphan(s), %d stale%s. ",
-			bundleDir, verStr, res.ConceptCount, len(res.Errors), gateCount, warnCount, len(res.BrokenLinks), len(res.Orphans), res.StaleCount, flagSummary)
+		p("\nOKF %s check of \"%s\" (%s): %d concept(s), %d error(s), %d gate finding(s), %d warning(s); %d broken link(s), %d orphan(s), %d stale%s. ",
+			specLabel, bundleDir, verStr, res.ConceptCount, len(res.Errors), gateCount, warnCount, len(res.BrokenLinks), len(res.Orphans), res.StaleCount, flagSummary)
 	} else {
 		warnCount += gateCount
-		p("\nOKF v0.2 check of \"%s\" (%s): %d concept(s), %d error(s), %d warning(s); %d broken link(s), %d orphan(s), %d stale%s. ",
-			bundleDir, verStr, res.ConceptCount, len(res.Errors), warnCount, len(res.BrokenLinks), len(res.Orphans), res.StaleCount, flagSummary)
+		p("\nOKF %s check of \"%s\" (%s): %d concept(s), %d error(s), %d warning(s); %d broken link(s), %d orphan(s), %d stale%s. ",
+			specLabel, bundleDir, verStr, res.ConceptCount, len(res.Errors), warnCount, len(res.BrokenLinks), len(res.Orphans), res.StaleCount, flagSummary)
 	}
 
 	switch {
@@ -185,5 +200,19 @@ func printValidationOutput(w io.Writer, res *okf.ValidationResult, bundleDir str
 		pln("Conformant, but the producer gate failed.")
 	default:
 		pln("Conformant.")
+	}
+
+	if res.Scorecard != nil {
+		sc := res.Scorecard
+		p("\nQuality Scorecard: Grade %s (Score: %d/100)\n", sc.Grade, sc.Score)
+		p("  • Epistemic Maintenance:   %3d/100 (Weight: 35%%)\n", sc.Maintenance)
+		p("  • Human Stewardship:       %3d/100 (Weight: 35%%)\n", sc.Stewardship)
+		p("  • Conformance Integrity:   %3d/100 (Weight: 30%%)\n", sc.Integrity)
+		if len(sc.Signals) > 0 {
+			p("  Signals:\n")
+			for _, sig := range sc.Signals {
+				p("    - %s\n", sig)
+			}
+		}
 	}
 }

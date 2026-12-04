@@ -15,45 +15,156 @@ import (
 
 // SearchResult represents a scored concept match.
 type SearchResult struct {
-	ConceptID   string   `json:"concept_id"`
-	Title       string   `json:"title"`
-	Type        string   `json:"type"`
-	Description string   `json:"description"`
-	Governance  string   `json:"governance,omitempty"`
-	CodeRefs    []string `json:"code_refs,omitempty"`
-	Score       float64  `json:"score"`
-	MatchedOn   []string `json:"matched_on"`
-	Tags        []string `json:"tags,omitempty"`
-	Inbound     []string `json:"inbound,omitempty"`
-	Outbound    []string `json:"outbound,omitempty"`
-	Scope       Scope    `json:"scope,omitempty"`
-	Priority    int      `json:"priority,omitempty"`
-	Origin      string   `json:"origin,omitempty"`
+	ConceptID      string         `json:"concept_id"`
+	Title          string         `json:"title"`
+	Type           string         `json:"type"`
+	Description    string         `json:"description"`
+	Governance     string         `json:"governance,omitempty"`
+	CodeRefs       []string       `json:"code_refs,omitempty"`
+	Score          float64        `json:"score"`
+	MatchedOn      []string       `json:"matched_on"`
+	Tags           []string       `json:"tags,omitempty"`
+	Inbound        []string       `json:"inbound,omitempty"`
+	Outbound       []string       `json:"outbound,omitempty"`
+	Scope          Scope          `json:"scope,omitempty"`
+	Priority       int            `json:"priority,omitempty"`
+	Origin         string         `json:"origin,omitempty"`
+	SupersededFrom string         `json:"superseded_from,omitempty"`
+	TrustTier      string         `json:"trust_tier,omitempty"`
+	Staleness      *StalenessInfo `json:"staleness,omitempty"`
 }
 
 var (
-	segmenter     gse.Segmenter
-	segmenterOnce sync.Once
+	segmenter        gse.Segmenter
+	segmenterOnce    sync.Once
+	segmenterLoadErr error
+
+	tokenCacheMu sync.RWMutex
+	tokenCache   = make(map[string][]string, 256)
 )
 
-// tokenize 保留英文 / 数字检索，同时对中文使用 gse 搜索模式分词。
-// 分词器只初始化一次，避免每次搜索重复加载词典。
+const (
+	maxTokenCacheEntries = 4096
+	maxTokenCacheKeyLen  = 65536
+)
+
+// chineseStopWords 收录高频中文虚词，仅在多词查询且存在实词时过滤，降低自然语言问句噪音。
+var chineseStopWords = map[string]struct{}{
+	"的": {}, "了": {}, "在": {}, "是": {}, "我": {}, "有": {}, "和": {}, "就": {},
+	"不": {}, "人": {}, "都": {}, "一": {}, "一个": {}, "上": {}, "也": {}, "很": {},
+	"到": {}, "说": {}, "要": {}, "去": {}, "你": {}, "会": {}, "着": {}, "没有": {},
+	"看": {}, "好": {}, "自己": {}, "这": {}, "那": {}, "之": {}, "与": {}, "及": {},
+	"或": {}, "为": {}, "对": {}, "把": {}, "被": {}, "让": {}, "从": {}, "中": {},
+	"里": {}, "吗": {}, "呢": {}, "啊": {}, "吧": {}, "么": {},
+}
+
+func isASCIIIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// protectTechTokens 在分词前保护易被符号切碎的常见技术标识（c++、c#、.net）。
+func protectTechTokens(lower string) string {
+	if !strings.ContainsAny(lower, "+#.") {
+		return lower
+	}
+	var sb strings.Builder
+	sb.Grow(len(lower) + 16)
+	for i := 0; i < len(lower); {
+		prevOK := i == 0 || !isASCIIIdentChar(lower[i-1])
+		if prevOK {
+			if strings.HasPrefix(lower[i:], "c++") && (i+3 == len(lower) || !isASCIIIdentChar(lower[i+3])) {
+				sb.WriteString(" okftokcpp ")
+				i += 3
+				continue
+			}
+			if strings.HasPrefix(lower[i:], "c#") && (i+2 == len(lower) || !isASCIIIdentChar(lower[i+2])) {
+				sb.WriteString(" okftokcsharp ")
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(lower[i:], ".net") && (i+4 == len(lower) || !isASCIIIdentChar(lower[i+4])) {
+				sb.WriteString(" okftokdotnet ")
+				i += 4
+				continue
+			}
+		}
+		sb.WriteByte(lower[i])
+		i++
+	}
+	return sb.String()
+}
+
+func restoreTechToken(tok string) string {
+	switch tok {
+	case "okftokcpp":
+		return "c++"
+	case "okftokcsharp":
+		return "c#"
+	case "okftokdotnet":
+		return ".net"
+	default:
+		return tok
+	}
+}
+
+// tokenize 保留英文 / 数字 / 关键技术标识检索，同时对中文使用 gse 搜索模式分词，并带受限内存缓存。
 func tokenize(s string) []string {
+	if s == "" {
+		return nil
+	}
+	if len(s) <= maxTokenCacheKeyLen {
+		tokenCacheMu.RLock()
+		cached, ok := tokenCache[s]
+		tokenCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
+
 	segmenterOnce.Do(func() {
-		// 使用 gse 编译时嵌入的简体中文词典，保证发布后的 exe 不依赖模块缓存路径。
-		_ = segmenter.LoadDictEmbed()
+		// 使用 gse 编译时嵌入的简体中文词典，保证发布后的可执行文件不依赖模块缓存路径。
+		segmenterLoadErr = segmenter.LoadDictEmbed()
 	})
 
+	prepared := protectTechTokens(strings.ToLower(s))
 	var out []string
-	for _, token := range segmenter.CutSearch(strings.ToLower(s), true) {
-		token = strings.TrimSpace(token)
-		if token == "" || !hasSearchRune(token) {
-			continue
-		}
-		// 标点不进入索引；保留单字中文，支持用户查询短词。
-		if hasLetterOrDigit(token) {
+	if segmenterLoadErr == nil {
+		for _, token := range segmenter.CutSearch(prepared, true) {
+			token = strings.TrimSpace(token)
+			if token == "" {
+				continue
+			}
+			token = restoreTechToken(token)
+			if !hasSearchRune(token) {
+				continue
+			}
 			out = append(out, token)
 		}
+	} else {
+		f := func(c rune) bool {
+			asciiDelimiter := (c < 'a' || c > 'z') && (c < '0' || c > '9')
+			if !asciiDelimiter {
+				return false
+			}
+			if c <= unicode.MaxASCII {
+				return true
+			}
+			return !unicode.IsLetter(c) && !unicode.IsDigit(c)
+		}
+		for _, w := range strings.FieldsFunc(prepared, f) {
+			if w != "" {
+				out = append(out, restoreTechToken(w))
+			}
+		}
+	}
+
+	if len(s) <= maxTokenCacheKeyLen {
+		tokenCacheMu.Lock()
+		if len(tokenCache) >= maxTokenCacheEntries {
+			tokenCache = make(map[string][]string, 256)
+		}
+		tokenCache[s] = out
+		tokenCacheMu.Unlock()
 	}
 	return out
 }
@@ -67,8 +178,33 @@ func hasSearchRune(s string) bool {
 	return false
 }
 
-func hasLetterOrDigit(s string) bool {
-	return hasSearchRune(s)
+// prepareQueryTokens 对查询词去重，并在存在实词时过滤中文高频停用词，避免噪音干扰与 50 词上限过早截断。
+func prepareQueryTokens(tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	dedup := make([]string, 0, len(tokens))
+	seen := make(map[string]struct{}, len(tokens))
+	for _, t := range tokens {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		dedup = append(dedup, t)
+	}
+	filtered := make([]string, 0, len(dedup))
+	for _, t := range dedup {
+		if _, isStop := chineseStopWords[t]; !isStop {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) > 0 {
+		dedup = filtered
+	}
+	if len(dedup) > 50 {
+		dedup = dedup[:50]
+	}
+	return dedup
 }
 
 // MaxSearchLimit defines the maximum allowable search results returned to prevent resource exhaustion.
@@ -78,14 +214,15 @@ const MaxSearchLimit = 100
 const MaxQueryLength = 1000
 
 // SearchOptions controls search parameters including query text, path filtering,
-// YAML frontmatter metadata filters, and staleness horizons.
+// YAML frontmatter metadata filters, staleness horizons, and optional Git freshness.
 type SearchOptions struct {
-	Query       string
-	TargetPath  string
-	Limit       int
-	Filter      string
-	StaleWithin time.Duration
-	BaseTime    time.Time
+	Query            string
+	TargetPath       string
+	Limit            int
+	Filter           string
+	StaleWithin      time.Duration
+	BaseTime         time.Time
+	WithGitFreshness bool
 }
 
 // Search queries the bundle using in-memory BM25/TF-IDF token scoring over frontmatter and body.
@@ -212,6 +349,8 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 			})
 		}
 
+		results = b.forwardSupersededResults(results, opts)
+
 		sort.Slice(results, func(i, j int) bool {
 			rankI := governanceRank(results[i].Governance)
 			rankJ := governanceRank(results[j].Governance)
@@ -227,6 +366,7 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 		if len(results) > limit {
 			results = results[:limit]
 		}
+		b.enrichSearchResults(results, opts.WithGitFreshness)
 		return results, nil
 	}
 
@@ -239,12 +379,9 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 			}
 		}
 
-		qTokens := tokenize(query)
+		qTokens := prepareQueryTokens(tokenize(query))
 		if len(qTokens) == 0 {
 			return []SearchResult{}, nil
-		}
-		if len(qTokens) > 50 {
-			qTokens = qTokens[:50]
 		}
 
 		N := float64(len(b.Concepts))
@@ -399,6 +536,8 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 			}
 		}
 
+		results = b.forwardSupersededResults(results, opts)
+
 		sort.Slice(results, func(i, j int) bool {
 			if results[i].Score == results[j].Score {
 				return results[i].ConceptID < results[j].ConceptID
@@ -409,6 +548,7 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 		if len(results) > limit {
 			results = results[:limit]
 		}
+		b.enrichSearchResults(results, opts.WithGitFreshness)
 		return results, nil
 	}
 
@@ -443,6 +583,8 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 		})
 	}
 
+	results = b.forwardSupersededResults(results, opts)
+
 	sort.Slice(results, func(i, j int) bool {
 		rankI := governanceRank(results[i].Governance)
 		rankJ := governanceRank(results[j].Governance)
@@ -459,7 +601,108 @@ func (b *Bundle) SearchAdvanced(opts SearchOptions) ([]SearchResult, error) {
 		results = results[:limit]
 	}
 
+	b.enrichSearchResults(results, opts.WithGitFreshness)
 	return results, nil
+}
+
+func (b *Bundle) enrichSearchResults(results []SearchResult, withGitFreshness bool) {
+	if len(results) == 0 {
+		return
+	}
+	var gitStaleness map[string]*StalenessInfo
+	if withGitFreshness {
+		gitStaleness = ResolveBundleStaleness(b, true)
+	}
+	for i := range results {
+		c := b.Concepts[results[i].ConceptID]
+		if c == nil {
+			continue
+		}
+		results[i].TrustTier = TrustTier(c)
+		if withGitFreshness {
+			results[i].Staleness = gitStaleness[results[i].ConceptID]
+		} else {
+			results[i].Staleness = FrontmatterStaleness(c, b.RootPath)
+		}
+	}
+}
+
+func filterRequestsDeprecated(filterExpr string) bool {
+	if strings.TrimSpace(filterExpr) == "" {
+		return false
+	}
+	preds, err := parseFilterClauses(filterExpr)
+	if err != nil {
+		return false
+	}
+	for _, p := range preds {
+		if p.key == "status" && p.operator == "=" && strings.EqualFold(p.value, "deprecated") {
+			return true
+		}
+		if p.key == "superseded_by" {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardSupersededResults follows superseded_by on deprecated concepts in search results
+// so consumers querying current knowledge receive the replacement concept (OKF v0.3 §5.4).
+// If the filter explicitly asks for deprecated concepts or superseded_by, results are left untouched.
+func (b *Bundle) forwardSupersededResults(results []SearchResult, opts SearchOptions) []SearchResult {
+	if len(results) == 0 || filterRequestsDeprecated(opts.Filter) {
+		return results
+	}
+
+	byID := make(map[string]SearchResult, len(results))
+	order := make([]string, 0, len(results))
+
+	upsert := func(r SearchResult) {
+		if existing, exists := byID[r.ConceptID]; exists {
+			// Prefer a direct match over a forwarded one when scores tie, otherwise keep higher score.
+			if r.Score > existing.Score || (r.Score == existing.Score && existing.SupersededFrom != "" && r.SupersededFrom == "") {
+				byID[r.ConceptID] = r
+			}
+			return
+		}
+		byID[r.ConceptID] = r
+		order = append(order, r.ConceptID)
+	}
+
+	for _, r := range results {
+		c := b.Concepts[r.ConceptID]
+		if c != nil && strings.EqualFold(c.Status, "deprecated") && strings.TrimSpace(c.SupersededBy) != "" {
+			if sr, err := b.ResolveSuperseded(c.ID); err == nil && sr != nil && sr.Forwarded && sr.Target != nil {
+				target := sr.Target
+				forwarded := SearchResult{
+					ConceptID:      target.ID,
+					Title:          target.Title,
+					Type:           target.Type,
+					Description:    target.Description,
+					Governance:     target.EffectiveGovernance(),
+					CodeRefs:       target.CodeRefs,
+					Score:          r.Score,
+					MatchedOn:      r.MatchedOn,
+					Tags:           target.Tags,
+					Inbound:        b.InboundGraph[target.ID],
+					Outbound:       b.Graph[target.ID],
+					Scope:          r.Scope,
+					Priority:       r.Priority,
+					Origin:         r.Origin,
+					SupersededFrom: c.ID,
+				}
+				upsert(forwarded)
+				continue
+			}
+		}
+		upsert(r)
+	}
+
+	out := make([]SearchResult, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	return out
 }
 
 // matchCodeRef tests whether target matches a code reference pattern.

@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ var newlineReplacer = strings.NewReplacer("\r", " ", "\n", " ")
 
 // frontmatterSmuggleRegex matches reserved frontmatter keys in a body line, including quoted keys
 // and whitespace before the colon, which a plain prefix check would miss.
-var frontmatterSmuggleRegex = regexp.MustCompile(`(?i)^\s*["']?(verified|governance|generated|type|status|code_refs|stale_after)["']?\s*:`)
+var frontmatterSmuggleRegex = regexp.MustCompile(`(?i)^\s*["']?(verified|governance|generated|type|status|superseded_by|code_refs|stale_after|x-okf-memory-protected)["']?\s*:`)
 
 func titleCase(s string) string {
 	if s == "" {
@@ -64,8 +65,51 @@ func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// InitBundle 创建 OKF v0.2 知识库的 index.md 和 log.md，并保留已有文件。
+// isSymlinkOrJunction 检查路径本身是否为符号链接或 Windows 目录 junction（不影响合法祖先软链，如 macOS /tmp）。
+func isSymlinkOrJunction(dir string) (bool, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return true, nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false, err
+	}
+	parent := filepath.Dir(absDir)
+	if parent == absDir {
+		return false, nil
+	}
+	realDir, err := resolveExistingPath(absDir)
+	if err != nil {
+		return false, err
+	}
+	realParent, err := resolveExistingPath(parent)
+	if err != nil {
+		return false, err
+	}
+	expected := filepath.Join(realParent, filepath.Base(absDir))
+	if runtime.GOOS == "windows" {
+		return !strings.EqualFold(filepath.Clean(realDir), filepath.Clean(expected)), nil
+	}
+	return filepath.Clean(realDir) != filepath.Clean(expected), nil
+}
+
+// InitBundle 创建 OKF v0.3 知识库的 index.md 和 log.md，保留已有文件并兼容现有 v0.2/v0.3 知识库。
 func InitBundle(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("bundle path must be a directory, not a symlink: %s", dir)
+		}
+		if isLink, linkErr := isSymlinkOrJunction(dir); linkErr == nil && isLink {
+			return fmt.Errorf("bundle path must be a directory, not a symlink or junction: %s", dir)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to inspect bundle directory: %w", err)
+	}
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
@@ -76,36 +120,46 @@ func InitBundle(dir string) error {
 	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		return fmt.Errorf("bundle path must be a directory, not a symlink: %s", dir)
 	}
-
-	rootIndex := filepath.Join(dir, "index.md")
-	logFile := filepath.Join(dir, "log.md")
-	for _, file := range []string{rootIndex, logFile} {
-		info, err := os.Lstat(file)
-		if err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-			return fmt.Errorf("bundle file must be a regular file, not a symlink: %s", file)
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to inspect bundle file %s: %w", file, err)
-		}
+	if isLink, linkErr := isSymlinkOrJunction(dir); linkErr == nil && isLink {
+		return fmt.Errorf("bundle path must be a directory, not a symlink or junction: %s", dir)
 	}
 
-	indexContent := "---\nokf_version: \"0.2\"\n---\n\n# Knowledge Base\n\n"
-	if err := writeBundleFileIfAbsent(rootIndex, []byte(indexContent)); err != nil {
-		return fmt.Errorf("failed to write root index.md: %w", err)
+	if err := WithBundleLock(dir, func() error {
+		rootIndex := filepath.Join(dir, "index.md")
+		logFile := filepath.Join(dir, "log.md")
+		for _, file := range []string{rootIndex, logFile} {
+			info, inspectErr := os.Lstat(file)
+			if inspectErr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+				return fmt.Errorf("bundle file must be a regular file, not a symlink: %s", file)
+			}
+			if inspectErr != nil && !os.IsNotExist(inspectErr) {
+				return fmt.Errorf("failed to inspect bundle file %s: %w", file, inspectErr)
+			}
+		}
+
+		indexContent := "---\nokf_version: \"0.3\"\n---\n\n# Knowledge Base\n\n"
+		if err := writeBundleFileIfAbsent(rootIndex, []byte(indexContent)); err != nil {
+			return fmt.Errorf("failed to write root index.md: %w", err)
+		}
+
+		today := time.Now().UTC().Format("2006-01-02")
+		logContent := fmt.Sprintf("## %s\n* **Creation**: Initialized OKF v0.3 knowledge bundle.\n", today)
+		if err := writeBundleFileIfAbsent(logFile, []byte(logContent)); err != nil {
+			return fmt.Errorf("failed to write log.md: %w", err)
+		}
+
+		return nil
+	}); err != nil {
+		return err
 	}
-	today := time.Now().UTC().Format("2006-01-02")
-	logContent := fmt.Sprintf("## %s\n* **Creation**: Initialized OKF v0.2 knowledge bundle.\n", today)
-	if err := writeBundleFileIfAbsent(logFile, []byte(logContent)); err != nil {
-		return fmt.Errorf("failed to write log.md: %w", err)
-	}
+
 	bundle, err := LoadBundle(dir)
 	if err != nil {
 		return fmt.Errorf("failed to load initialized bundle: %w", err)
 	}
-	if bundle.DeclaredVer != "0.2" {
-		return fmt.Errorf("root index.md must declare okf_version: \"0.2\"")
+	if bundle.DeclaredVer != "0.2" && bundle.DeclaredVer != "0.3" {
+		return fmt.Errorf("root index.md must declare okf_version: \"0.2\" or \"0.3\"")
 	}
-
 	return nil
 }
 
@@ -136,17 +190,90 @@ func writeBundleFileIfAbsent(file string, content []byte) error {
 	return nil
 }
 
+// ResolveStaleAfter parses a stale_after input string into a canonical YYYY-MM-DD UTC date.
+// An empty string "" returns ("", "", nil) to indicate clearing the key.
+// Supported formats: ISO date (YYYY-MM-DD), ISO 8601 timestamp (normalized to UTC date),
+// or relative duration matching ParseRelativeDuration (e.g. "14d", "2w", "3m", "90d").
+// Dates strictly before today (UTC) succeed and return a non-empty warning string.
+func ResolveStaleAfter(raw string, now time.Time) (string, string, error) {
+	if raw == "" {
+		return "", "", nil
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", "", fmt.Errorf("invalid stale_after %q: cannot contain newlines", raw)
+	}
+	if strings.Contains(raw, "---") {
+		return "", "", fmt.Errorf("invalid stale_after %q: cannot contain frontmatter delimiter '---'", raw)
+	}
+
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("invalid stale_after %q: whitespace-only value is not allowed (use empty string \"\" to clear)", raw)
+	}
+
+	nowUTC := now.UTC()
+	var resolved string
+
+	if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+		resolved = t.Format("2006-01-02")
+	} else if t, ok := parseTimestamp(trimmed); ok {
+		resolved = t.UTC().Format("2006-01-02")
+	} else if d, err := ParseRelativeDuration(trimmed); err == nil {
+		resolved = nowUTC.Add(d).Format("2006-01-02")
+	} else {
+		return "", "", fmt.Errorf("invalid stale_after %q: expected YYYY-MM-DD, ISO 8601 timestamp, or relative duration (e.g. 14d, 2w, 3m)", raw)
+	}
+
+	today := nowUTC.Format("2006-01-02")
+	var warning string
+	if resolved < today {
+		warning = fmt.Sprintf("stale_after date %s is in the past (today is %s)", resolved, today)
+	}
+	return resolved, warning, nil
+}
+
 // AppendLogEntry prepends a new dated change entry to log.md.
 func AppendLogEntry(bundleDir, entryType, description string) error {
-	entryType = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(entryType, "\r", " "), "\n", " "))
-	description = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(description, "\r", " "), "\n", " "))
-
 	logPath := filepath.Join(bundleDir, "log.md")
 	if _, err := ensureWithinRoot(bundleDir, logPath); err != nil {
 		return err
 	}
+	return WithBundleLock(bundleDir, func() error {
+		return appendLogEntryLocked(bundleDir, entryType, description)
+	})
+}
+
+func appendLogEntryLocked(bundleDir, entryType, description string) error {
+	entryType = strings.TrimSpace(newlineReplacer.Replace(entryType))
+	description = strings.TrimSpace(newlineReplacer.Replace(description))
 	today := time.Now().UTC().Format("2006-01-02")
 	newEntry := fmt.Sprintf("* **%s**: %s\n", entryType, description)
+	return insertLogLineLocked(bundleDir, today, newEntry)
+}
+
+func appendTimestampedLogEntryLocked(bundleDir string, at time.Time, entryType, description, changeNote string) error {
+	entryType = strings.TrimSpace(newlineReplacer.Replace(entryType))
+	description = strings.TrimSpace(newlineReplacer.Replace(description))
+	changeNote = strings.TrimSpace(newlineReplacer.Replace(changeNote))
+
+	atUTC := at.UTC()
+	today := atUTC.Format("2006-01-02")
+	ts := atUTC.Format(time.RFC3339)
+
+	var newEntry string
+	if changeNote != "" {
+		newEntry = fmt.Sprintf("* **%s** [%s]: %s — %s\n", entryType, ts, description, changeNote)
+	} else {
+		newEntry = fmt.Sprintf("* **%s** [%s]: %s\n", entryType, ts, description)
+	}
+	return insertLogLineLocked(bundleDir, today, newEntry)
+}
+
+func insertLogLineLocked(bundleDir, dayHeading, newEntry string) error {
+	logPath := filepath.Join(bundleDir, "log.md")
+	if _, err := ensureWithinRoot(bundleDir, logPath); err != nil {
+		return err
+	}
 
 	existingContent := ""
 	// #nosec G304 -- logPath is guaranteed within bundleDir via ensureWithinRoot
@@ -154,10 +281,24 @@ func AppendLogEntry(bundleDir, entryType, description string) error {
 		existingContent = string(data)
 	}
 
-	heading := fmt.Sprintf("## %s\n", today)
-	if strings.Contains(existingContent, heading) {
-		// Insert under existing today heading
-		existingContent = strings.Replace(existingContent, heading, heading+newEntry, 1)
+	heading := fmt.Sprintf("## %s\n", dayHeading)
+	if idx := strings.Index(existingContent, heading); idx != -1 {
+		afterHeading := existingContent[idx+len(heading):]
+		nextHeadingIdx := strings.Index(afterHeading, "\n## ")
+		todaySection := afterHeading
+		if nextHeadingIdx != -1 {
+			todaySection = afterHeading[:nextHeadingIdx]
+		}
+
+		targetEntry := strings.TrimSpace(newEntry)
+		for _, line := range strings.Split(todaySection, "\n") {
+			if strings.TrimSpace(line) == targetEntry {
+				// Exact entry already recorded today; avoid redundant duplicate lines
+				return nil
+			}
+		}
+
+		existingContent = existingContent[:idx+len(heading)] + newEntry + existingContent[idx+len(heading):]
 	} else {
 		// Prepend today heading
 		existingContent = heading + newEntry + "\n" + strings.TrimLeft(existingContent, "\n")
@@ -264,6 +405,74 @@ func UpdateParentIndex(bundleDir string, c *Concept) error {
 		return err
 	}
 
+	return WithBundleLock(bundleDir, func() error {
+		return updateParentIndexLocked(bundleDir, c)
+	})
+}
+
+// splitRawFrontmatter splits content into its exact raw frontmatter prefix
+// (including both '---' delimiter lines and the trailing newline) and the remaining body.
+// If content has no frontmatter block, prefix is empty and body is content unchanged.
+func splitRawFrontmatter(content string) (prefix, body string) {
+	offset := 0
+	if strings.HasPrefix(content, "\ufeff") {
+		offset = len("\ufeff")
+	}
+	rest := content[offset:]
+	if !strings.HasPrefix(rest, "---") {
+		return "", content
+	}
+	nlIdx := strings.IndexByte(rest, '\n')
+	if nlIdx == -1 {
+		return "", content
+	}
+	firstLine := strings.TrimRight(rest[:nlIdx], "\r")
+	if firstLine != "---" {
+		return "", content
+	}
+
+	pos := offset + nlIdx + 1
+	for pos < len(content) {
+		nextNL := strings.IndexByte(content[pos:], '\n')
+		var lineEnd, afterLine int
+		if nextNL == -1 {
+			lineEnd = len(content)
+			afterLine = len(content)
+		} else {
+			lineEnd = pos + nextNL
+			afterLine = lineEnd + 1
+		}
+		if strings.TrimRight(content[pos:lineEnd], "\r") == "---" {
+			return content[:afterLine], content[afterLine:]
+		}
+		pos = afterLine
+	}
+	return "", content
+}
+
+func updateParentIndexLocked(bundleDir string, c *Concept) error {
+	absBundle, err := filepath.Abs(bundleDir)
+	if err != nil {
+		return fmt.Errorf("invalid bundle directory: %w", err)
+	}
+
+	normConceptPath := strings.ReplaceAll(c.Path, "\\", "/")
+	dir := path.Dir(normConceptPath)
+	indexRelPath := "index.md"
+	if dir != "." {
+		indexRelPath = filepath.Join(filepath.FromSlash(dir), "index.md")
+	}
+
+	indexPath := filepath.Join(absBundle, filepath.Clean(indexRelPath))
+	rel, err := filepath.Rel(absBundle, indexPath)
+	relSlash := strings.ReplaceAll(rel, "\\", "/")
+	if err != nil || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return fmt.Errorf("path traversal denied: parent index %q escapes bundle directory", indexRelPath)
+	}
+	if _, err := ensureWithinRoot(bundleDir, indexPath); err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(filepath.Dir(indexPath), 0o755); err != nil {
 		return fmt.Errorf("failed to create directory for parent index %q: %w", indexRelPath, err)
 	}
@@ -288,27 +497,39 @@ func UpdateParentIndex(bundleDir string, c *Concept) error {
 		// Create index.md with default header
 		header := fmt.Sprintf("# %s\n\n", titleCase(filepath.Base(dir)))
 		if dir == "." {
-			header = "---\nokf_version: \"0.2\"\n---\n\n# Knowledge Base\n\n"
+			header = "---\nokf_version: \"0.3\"\n---\n\n# Knowledge Base\n\n"
 		}
 		existingContent = header
 	}
 
-	// Check if already listed
+	// Preserve any existing frontmatter verbatim (OKF v0.3 §8.1); only search/mutate body.
+	fmPrefix, bodyPart := splitRawFrontmatter(existingContent)
+
+	// Check if already listed in body
 	linkTarget := fmt.Sprintf("(%s)", targetFilename)
-	if strings.Contains(existingContent, linkTarget) {
+	if strings.Contains(bodyPart, linkTarget) {
 		// Update existing line
-		lines := strings.Split(existingContent, "\n")
+		lines := strings.Split(bodyPart, "\n")
 		for i, l := range lines {
 			if strings.Contains(l, linkTarget) {
 				lines[i] = newListing
 				break
 			}
 		}
-		existingContent = strings.Join(lines, "\n")
+		bodyPart = strings.Join(lines, "\n")
 	} else {
 		// Append listing
-		existingContent = strings.TrimRight(existingContent, "\n") + "\n" + newListing + "\n"
+		if bodyPart == "" {
+			if fmPrefix != "" && !strings.HasSuffix(fmPrefix, "\n") {
+				bodyPart = "\n\n" + newListing + "\n"
+			} else {
+				bodyPart = "\n" + newListing + "\n"
+			}
+		} else {
+			bodyPart = strings.TrimRight(bodyPart, "\n") + "\n" + newListing + "\n"
+		}
 	}
+	existingContent = fmPrefix + bodyPart
 
 	// #nosec G703 -- indexPath is verified within bundleDir
 	return atomicWriteFile(indexPath, []byte(existingContent), 0o644)
@@ -395,6 +616,8 @@ func sanitizeConceptMetadata(c *Concept) error {
 		{"type", c.Type},
 		{"title", c.Title},
 		{"description", c.Description},
+		{"stale_after", c.StaleAfter},
+		{"superseded_by", c.SupersededBy},
 	}
 	if c.Generated != nil {
 		fields = append(fields, struct {
@@ -438,14 +661,38 @@ func sanitizeConceptMetadata(c *Concept) error {
 
 // SaveOptions controls bookkeeping and authoring metadata when persisting a concept.
 type SaveOptions struct {
-	IsNew     bool
-	AutoLog   bool
-	AutoIndex bool
-	Actor     string
+	IsNew          bool
+	AutoLog        bool
+	AutoIndex      bool
+	Actor          string
+	ChangeNote     string
+	LogDetail      string
+	LogEntryType   string
+	AllowProtected bool
 }
 
 // SaveConcept writes a concept file to disk and optionally executes automatic bookkeeping.
+// The entire mutation (concept file write + parent index update + log entry) executes
+// inside a cross-process bundle write lock, and performs an optimistic concurrency check
+// when persisting an existing concept loaded via LoadBundle.
 func SaveConcept(bundleDir string, c *Concept, opts SaveOptions) error {
+	if c.ID == "" && c.Path != "" {
+		c.ID = strings.TrimSuffix(c.Path, ".md")
+	}
+	if err := ValidateConceptID(c.ID); err != nil {
+		return fmt.Errorf("invalid concept ID: %w", err)
+	}
+
+	if _, err := resolveInBundle(bundleDir, c.Path); err != nil {
+		return err
+	}
+
+	return WithBundleLock(bundleDir, func() error {
+		return saveConceptLocked(bundleDir, c, opts)
+	})
+}
+
+func saveConceptLocked(bundleDir string, c *Concept, opts SaveOptions) error {
 	if c.ID == "" && c.Path != "" {
 		c.ID = strings.TrimSuffix(c.Path, ".md")
 	}
@@ -463,12 +710,32 @@ func SaveConcept(bundleDir string, c *Concept, opts SaveOptions) error {
 	if actor == "" {
 		actor = "agent/okf-tool"
 	}
+	if err := ensureWriteAllowed(fullPath, c, actor, opts.AllowProtected); err != nil {
+		return err
+	}
 	if err := ensureNoForgedHumanVerification(fullPath, c, actor, opts.IsNew); err != nil {
 		return err
 	}
+
+	// Stage 2b: Optimistic Concurrency Check (CAS) when updating a concept loaded from disk
+	if !opts.IsNew && c.sourceHash != "" {
+		// #nosec G304 -- fullPath is validated and confined to bundleDir by resolveInBundle
+		if diskData, readErr := os.ReadFile(fullPath); readErr == nil {
+			if hashConceptContent(string(diskData)) != c.sourceHash {
+				return fmt.Errorf("%w: concept %q was modified on disk since it was loaded", ErrConcurrentModification, c.Path)
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	var genExtra map[string]string
+	if c.Generated != nil && len(c.Generated.Extra) > 0 {
+		genExtra = c.Generated.Extra
+	}
 	c.Generated = &Generated{
-		By: actor,
-		At: time.Now().UTC().Format(time.RFC3339),
+		By:    actor,
+		At:    now.Format(time.RFC3339),
+		Extra: genExtra,
 	}
 
 	if err := sanitizeConceptMetadata(c); err != nil {
@@ -489,22 +756,49 @@ func SaveConcept(bundleDir string, c *Concept, opts SaveOptions) error {
 	if err := atomicWriteFile(fullPath, []byte(raw), 0o644); err != nil {
 		return fmt.Errorf("failed to write concept: %w", err)
 	}
+	c.RawContent = raw
+	if c.sourceHash != "" {
+		c.sourceHash = hashConceptContent(raw)
+	}
 
 	// Automated Bookkeeping
 	if opts.AutoIndex {
-		if err := UpdateParentIndex(bundleDir, c); err != nil {
+		if err := updateParentIndexLocked(bundleDir, c); err != nil {
 			return fmt.Errorf("failed to update parent index: %w", err)
 		}
 	}
 
 	if opts.AutoLog {
-		entryType := "Update"
-		desc := fmt.Sprintf("Updated concept `%s`.", c.Path)
+		entryType := opts.LogEntryType
+		detail := strings.TrimSpace(opts.LogDetail)
+		var desc string
 		if opts.IsNew {
-			entryType = "Creation"
-			desc = fmt.Sprintf("Documented concept `%s` (%s).", c.Path, c.Title)
+			if entryType == "" {
+				entryType = "Creation"
+			}
+			if detail != "" {
+				desc = fmt.Sprintf("Documented concept `%s` (%s); %s.", c.Path, c.Title, detail)
+			} else {
+				desc = fmt.Sprintf("Documented concept `%s` (%s).", c.Path, c.Title)
+			}
+		} else if strings.EqualFold(entryType, "Deprecation") {
+			entryType = "Deprecation"
+			if detail != "" {
+				desc = fmt.Sprintf("Deprecated concept `%s` (%s).", c.Path, detail)
+			} else {
+				desc = fmt.Sprintf("Deprecated concept `%s`.", c.Path)
+			}
+		} else {
+			if entryType == "" {
+				entryType = "Update"
+			}
+			if detail != "" {
+				desc = fmt.Sprintf("Updated concept `%s` (%s).", c.Path, detail)
+			} else {
+				desc = fmt.Sprintf("Updated concept `%s`.", c.Path)
+			}
 		}
-		if err := AppendLogEntry(bundleDir, entryType, desc); err != nil {
+		if err := appendTimestampedLogEntryLocked(bundleDir, now, entryType, desc, opts.ChangeNote); err != nil {
 			return fmt.Errorf("failed to append log entry: %w", err)
 		}
 	}
@@ -512,8 +806,68 @@ func SaveConcept(bundleDir string, c *Concept, opts SaveOptions) error {
 	return nil
 }
 
+// UpdateConcept loads the latest concept state from bundleDir, applies mutateFn,
+// and saves the updated concept (including optional index and log bookkeeping)
+// atomically inside a single cross-process bundle write lock.
+func UpdateConcept(bundleDir, conceptID string, opts SaveOptions, mutateFn func(c *Concept) error) (*Concept, error) {
+	cleanID := strings.TrimSpace(strings.TrimSuffix(conceptID, ".md"))
+	if err := ValidateConceptID(cleanID); err != nil {
+		return nil, fmt.Errorf("invalid concept ID: %w", err)
+	}
+
+	var result *Concept
+	err := WithBundleLock(bundleDir, func() error {
+		b, err := LoadBundle(bundleDir)
+		if err != nil {
+			return fmt.Errorf("failed to load bundle: %w", err)
+		}
+
+		c, ok := b.Concepts[cleanID]
+		if !ok {
+			return fmt.Errorf("%w: '%s' in %s", ErrConceptNotFound, cleanID, bundleDir)
+		}
+
+		prevStatus := c.Status
+		updated := *c
+		if err := mutateFn(&updated); err != nil {
+			return err
+		}
+
+		if opts.LogEntryType == "" && !strings.EqualFold(prevStatus, "deprecated") && strings.EqualFold(updated.Status, "deprecated") {
+			opts.LogEntryType = "Deprecation"
+		}
+
+		opts.IsNew = false
+		if err := saveConceptLocked(bundleDir, &updated, opts); err != nil {
+			return err
+		}
+		result = &updated
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// RelateOptions controls bookkeeping and provenance when relating two concepts.
+type RelateOptions struct {
+	Actor      string
+	AutoLog    bool
+	ChangeNote string
+}
+
 // RelateConcepts creates a relative markdown link between source and target concepts.
 func RelateConcepts(bundleDir, sourceID, targetID, relationDesc, actor string) error {
+	return RelateConceptsWithOptions(bundleDir, sourceID, targetID, relationDesc, RelateOptions{
+		Actor:   actor,
+		AutoLog: true,
+	})
+}
+
+// RelateConceptsWithOptions creates a relative markdown link between source and target concepts
+// with optional log suppression and change note bookkeeping.
+func RelateConceptsWithOptions(bundleDir, sourceID, targetID, relationDesc string, opts RelateOptions) error {
 	relationDesc = strings.TrimSpace(newlineReplacer.Replace(relationDesc))
 
 	sourceID = strings.TrimSpace(strings.TrimSuffix(sourceID, ".md"))
@@ -529,58 +883,64 @@ func RelateConcepts(bundleDir, sourceID, targetID, relationDesc, actor string) e
 		return fmt.Errorf("cannot relate concept to itself (%s)", sourceID)
 	}
 
-	b, err := LoadBundle(bundleDir)
-	if err != nil {
-		return fmt.Errorf("failed to load bundle: %w", err)
-	}
+	return WithBundleLock(bundleDir, func() error {
+		b, err := LoadBundle(bundleDir)
+		if err != nil {
+			return fmt.Errorf("failed to load bundle: %w", err)
+		}
 
-	srcConcept, ok := b.Concepts[sourceID]
-	if !ok {
-		return fmt.Errorf("source concept '%s' not found", sourceID)
-	}
+		srcConcept, ok := b.Concepts[sourceID]
+		if !ok {
+			return fmt.Errorf("source concept '%s' not found", sourceID)
+		}
 
-	tgtConcept, ok := b.Concepts[targetID]
-	if !ok {
-		return fmt.Errorf("target concept '%s' not found", targetID)
-	}
+		tgtConcept, ok := b.Concepts[targetID]
+		if !ok {
+			return fmt.Errorf("target concept '%s' not found", targetID)
+		}
 
-	// Compute relative path from source's directory to target
-	srcDir := filepath.Dir(srcConcept.Path)
-	relPath, err := filepath.Rel(srcDir, tgtConcept.Path)
-	if err != nil {
-		return fmt.Errorf("failed to compute relative path: %w", err)
-	}
-	relPath = filepath.ToSlash(relPath)
+		// Compute relative path from source's directory to target
+		srcDir := filepath.Dir(srcConcept.Path)
+		relPath, err := filepath.Rel(srcDir, tgtConcept.Path)
+		if err != nil {
+			return fmt.Errorf("failed to compute relative path: %w", err)
+		}
+		relPath = filepath.ToSlash(relPath)
 
-	linkText := tgtConcept.Title
-	if linkText == "" {
-		linkText = filepath.Base(targetID)
-	}
+		linkText := tgtConcept.Title
+		if linkText == "" {
+			linkText = filepath.Base(targetID)
+		}
 
-	relStatement := fmt.Sprintf("\n- Related to [%s](%s)", linkText, relPath)
-	if relationDesc != "" {
-		relStatement = fmt.Sprintf("\n- [%s](%s): %s", linkText, relPath, relationDesc)
-	}
-	if hasRelationship(srcConcept.Body, relPath, relationDesc) {
-		return nil
-	}
+		relStatement := fmt.Sprintf("\n- Related to [%s](%s)", linkText, relPath)
+		if relationDesc != "" {
+			relStatement = fmt.Sprintf("\n- [%s](%s): %s", linkText, relPath, relationDesc)
+		}
+		if hasRelationship(srcConcept.Body, relPath, relationDesc) {
+			return nil
+		}
 
-	srcConcept.Body = insertRelationship(srcConcept.Body, strings.TrimPrefix(relStatement, "\n"))
+		srcConcept.Body = insertRelationship(srcConcept.Body, strings.TrimPrefix(relStatement, "\n"))
 
-	if err := SaveConcept(bundleDir, srcConcept, SaveOptions{
-		IsNew:     false,
-		AutoLog:   false,
-		AutoIndex: false,
-		Actor:     actor,
-	}); err != nil {
-		return fmt.Errorf("failed to save related concept: %w", err)
-	}
+		if err := saveConceptLocked(bundleDir, srcConcept, SaveOptions{
+			IsNew:     false,
+			AutoLog:   false,
+			AutoIndex: false,
+			Actor:     opts.Actor,
+		}); err != nil {
+			return fmt.Errorf("failed to save related concept: %w", err)
+		}
 
-	logDesc := fmt.Sprintf("Linked `%s` to `%s`.", srcConcept.Path, tgtConcept.Path)
-	if relationDesc != "" {
-		logDesc = fmt.Sprintf("Linked `%s` to `%s` (%s).", srcConcept.Path, tgtConcept.Path, relationDesc)
-	}
-	return AppendLogEntry(bundleDir, "Update", logDesc)
+		if !opts.AutoLog {
+			return nil
+		}
+
+		logDesc := fmt.Sprintf("Linked `%s` to `%s`.", srcConcept.Path, tgtConcept.Path)
+		if relationDesc != "" {
+			logDesc = fmt.Sprintf("Linked `%s` to `%s` (%s).", srcConcept.Path, tgtConcept.Path, relationDesc)
+		}
+		return appendTimestampedLogEntryLocked(bundleDir, time.Now().UTC(), "Relate", logDesc, opts.ChangeNote)
+	})
 }
 
 func hasRelationship(body, relPath, relationDesc string) bool {
@@ -599,13 +959,17 @@ func hasRelationship(body, relPath, relationDesc string) bool {
 		if inFence {
 			continue
 		}
+		clean := trimmed
+		if strings.HasPrefix(clean, "- ") || strings.HasPrefix(clean, "* ") {
+			clean = clean[2:]
+		}
 		if relationDesc == "" {
-			if strings.HasPrefix(trimmed, "- Related to [") && strings.HasSuffix(trimmed, "]("+relPath+")") {
+			if (strings.HasPrefix(trimmed, "- Related to [") || strings.HasPrefix(trimmed, "* Related to [") || strings.HasPrefix(clean, "Related to [") || strings.HasPrefix(clean, "[")) && strings.Contains(clean, "]("+relPath+")") {
 				return true
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, "- [") && strings.HasSuffix(trimmed, "]("+relPath+"): "+relationDesc) {
+		if (strings.HasPrefix(clean, "[") || strings.HasPrefix(trimmed, "- [") || strings.HasPrefix(trimmed, "* [")) && (strings.HasSuffix(trimmed, "]("+relPath+"): "+relationDesc) || strings.HasSuffix(clean, "]("+relPath+"): "+relationDesc)) {
 			return true
 		}
 	}
@@ -627,9 +991,39 @@ func insertRelationship(body, relLine string) string {
 	return before + "\n" + relLine + "\n\n" + after + "\n"
 }
 
+func parseHeading(line string) (int, string) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "#") {
+		return 0, ""
+	}
+	level := 0
+	for level < len(trimmed) && trimmed[level] == '#' {
+		level++
+	}
+	if level > 6 || level == len(trimmed) || trimmed[level] != ' ' {
+		return 0, ""
+	}
+	title := strings.TrimSpace(trimmed[level:])
+	return level, title
+}
+
+func isRelatedHeading(title string) bool {
+	norm := strings.TrimSpace(strings.ToLower(title))
+	for len(norm) > 0 {
+		r := rune(norm[0])
+		if (r >= '0' && r <= '9') || r == '.' || r == '-' || r == ')' || r == ' ' || r == ':' {
+			norm = strings.TrimSpace(norm[1:])
+		} else {
+			break
+		}
+	}
+	return norm == "related concepts" || norm == "related" || strings.HasPrefix(norm, "related concepts")
+}
+
 func relatedSectionBounds(lines []string) (int, int, bool) {
 	inFence := false
 	start := -1
+	startLevel := 0
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
@@ -640,12 +1034,13 @@ func relatedSectionBounds(lines []string) (int, int, bool) {
 			continue
 		}
 		if start == -1 {
-			if trimmed == "# Related Concepts" || trimmed == "# Related" {
+			if level, title := parseHeading(line); level > 0 && isRelatedHeading(title) {
 				start = i + 1
+				startLevel = level
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, "# ") {
+		if level, _ := parseHeading(line); level > 0 && level <= startLevel {
 			return start, i, true
 		}
 	}
@@ -653,4 +1048,39 @@ func relatedSectionBounds(lines []string) (int, int, bool) {
 		return start, len(lines), true
 	}
 	return 0, 0, false
+}
+
+// PreserveRelatedSectionIfOmitted 在更新正文但未显式包含 Related 章节时，保留原有非空的 Related Concepts 段，
+// 避免 Agent 整体替换正文时无意清空既有知识关联并制造孤立概念。
+func PreserveRelatedSectionIfOmitted(oldBody, newBody string) string {
+	normNew := strings.ReplaceAll(newBody, "\r\n", "\n")
+	newLines := strings.Split(normNew, "\n")
+	if _, _, hasNew := relatedSectionBounds(newLines); hasNew {
+		return newBody
+	}
+
+	normOld := strings.ReplaceAll(oldBody, "\r\n", "\n")
+	oldLines := strings.Split(normOld, "\n")
+	start, end, hasOld := relatedSectionBounds(oldLines)
+	if !hasOld || start <= 0 || start > len(oldLines) || end < start {
+		return newBody
+	}
+
+	hasContent := false
+	for _, line := range oldLines[start:end] {
+		if strings.TrimSpace(line) != "" {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		return newBody
+	}
+
+	relatedBlock := strings.TrimSpace(strings.Join(oldLines[start-1:end], "\n"))
+	base := strings.TrimRight(newBody, "\r\n")
+	if strings.TrimSpace(base) == "" {
+		return "\n" + relatedBlock + "\n"
+	}
+	return base + "\n\n" + relatedBlock + "\n"
 }

@@ -232,6 +232,46 @@ func TestSearchSupportsChineseTerms(t *testing.T) {
 	}
 }
 
+func TestSearchPreservesTechTokensAndFiltersStopWords(t *testing.T) {
+	b := &okf.Bundle{Concepts: map[string]*okf.Concept{
+		"tech/cpp": {
+			ID:          "tech/cpp",
+			Title:       "C++ 渲染插件优化",
+			Description: "原生 C++ 内存布局与 SIMD 加速。",
+		},
+		"tech/csharp": {
+			ID:          "tech/csharp",
+			Title:       "C# 脚本规范",
+			Description: "Unity C# 与 .NET 异步协程约定。",
+		},
+		"noise/stop": {
+			ID:          "noise/stop",
+			Title:       "日常随笔",
+			Description: "这是一段包含很多的了是在和与的普通记录。",
+		},
+	}, Graph: map[string][]string{}, InboundGraph: map[string][]string{}}
+
+	cppRes := b.Search("C++", 5)
+	if len(cppRes) != 1 || cppRes[0].ConceptID != "tech/cpp" {
+		t.Fatalf("Search(C++) = %+v, want only tech/cpp", cppRes)
+	}
+	csRes := b.Search("C#", 5)
+	if len(csRes) != 1 || csRes[0].ConceptID != "tech/csharp" {
+		t.Fatalf("Search(C#) = %+v, want only tech/csharp", csRes)
+	}
+	dnRes := b.Search(".NET", 5)
+	if len(dnRes) != 1 || dnRes[0].ConceptID != "tech/csharp" {
+		t.Fatalf("Search(.NET) = %+v, want only tech/csharp", dnRes)
+	}
+	// 带高频虚词的自然语言问句不应把只有“的/是”的噪音文档误召回。
+	natRes := b.Search("C++ 的 优化 规范", 5)
+	for _, r := range natRes {
+		if r.ConceptID == "noise/stop" {
+			t.Fatalf("停用词噪音文档被误召回: %+v", natRes)
+		}
+	}
+}
+
 func TestSearchUsesConceptIDToBreakScoreTies(t *testing.T) {
 	b := &okf.Bundle{
 		Concepts: map[string]*okf.Concept{
@@ -590,6 +630,26 @@ func TestRelateConceptsUsesCanonicalRelatedSection(t *testing.T) {
 	if got := strings.Count(string(data), "[Target](target.md): illustrated only"); got != 2 {
 		t.Fatalf("fenced example suppressed or duplicated the real relationship: got %d occurrences\n%s", got, string(data))
 	}
+
+	// Test numbered H2 heading like "## 4. Related Concepts"
+	source.Body = "# Source\n\nSome introductory content.\n\n## 4. Related Concepts\n\n* [Existing](existing.md): prior note\n\n## 5. Next Steps\n\nFinal content."
+	if err := okf.SaveConcept(tmpDir, source, okf.SaveOptions{IsNew: false, Actor: "agent/test"}); err != nil {
+		t.Fatalf("Reset source with H2 related failed: %v", err)
+	}
+	if err := okf.RelateConcepts(tmpDir, "source", "target", "supports h2", "agent/test"); err != nil {
+		t.Fatalf("RelateConcepts with H2 related failed: %v", err)
+	}
+	data, err = os.ReadFile(filepath.Join(tmpDir, "source.md"))
+	if err != nil {
+		t.Fatalf("Read source with H2 related failed: %v", err)
+	}
+	content = string(data)
+	if strings.Count(content, "Related Concepts") != 1 {
+		t.Fatalf("RelateConcepts duplicated Related Concepts heading: %s", content)
+	}
+	if strings.Index(content, "[Target](target.md): supports h2") > strings.Index(content, "## 5. Next Steps") {
+		t.Fatalf("relationship was inserted after trailing H2 section: %s", content)
+	}
 }
 
 func TestBootstrap(t *testing.T) {
@@ -653,6 +713,17 @@ func TestBootstrap(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(tmpDir, "Makefile")); os.IsNotExist(err) {
 		t.Errorf("Makefile was not created")
 	}
+
+	// Verify SSoT tool symlinks exist and pass CheckToolSymlinks
+	statuses, err := okf.CheckToolSymlinks(tmpDir)
+	if err != nil {
+		t.Fatalf("CheckToolSymlinks failed: %v", err)
+	}
+	for _, st := range statuses {
+		if !st.IsValid {
+			t.Errorf("tool symlink %s (%s) is invalid: %s", st.ToolName, st.ToolPath, st.ErrorMessage)
+		}
+	}
 }
 
 func TestBootstrapExistingAGENTS_SmartAppend(t *testing.T) {
@@ -704,7 +775,7 @@ func TestBootstrapExistingAGENTS_SmartAppend(t *testing.T) {
 
 func TestValidateTrustOrdering(t *testing.T) {
 	b := &okf.Bundle{
-		DeclaredVer: "0.2",
+		DeclaredVer: "0.3",
 		Concepts: map[string]*okf.Concept{
 			"test/concept": {
 				ID:   "test/concept",
@@ -717,7 +788,7 @@ func TestValidateTrustOrdering(t *testing.T) {
 				Verified: []okf.Verified{
 					{
 						By: "human:reviewer@domain.dev",
-						At: "2026-08-10T12:00:00Z", // Predates generated.at
+						At: "2026-08-10T12:00:00Z", // Historical: predates generated.at
 					},
 				},
 			},
@@ -726,32 +797,36 @@ func TestValidateTrustOrdering(t *testing.T) {
 		Orphans:     []string{},
 	}
 
-	// Without --strict: warnings issued, but gate passed
+	// OKF v0.3 §5.3: historical verifications stay as audit history without gate findings,
+	// and do not count toward the active trust tier.
+	if got := okf.TrustTier(b.Concepts["test/concept"]); got != okf.TrustTierUnverified {
+		t.Errorf("Expected TrustTier %q for historical-only verification, got %q", okf.TrustTierUnverified, got)
+	}
+
 	res := okf.Validate(b, okf.ValidateOptions{Strict: false})
-	if !res.IsConformant {
-		t.Errorf("Expected bundle to be conformant")
+	if !res.IsConformant || !res.GatePassed {
+		t.Errorf("Expected bundle to be conformant and pass gate without --strict")
 	}
-	if !res.GatePassed {
-		t.Errorf("Expected gate to pass without --strict")
-	}
-	if len(res.GateFindings) != 1 {
-		t.Errorf("Expected 1 gate finding for superseded verification, got %d", len(res.GateFindings))
+	if len(res.GateFindings) != 0 {
+		t.Errorf("Expected 0 gate findings for historical verification, got %d: %v", len(res.GateFindings), res.GateFindings)
 	}
 
-	// With --strict: producer gate must fail
 	resStrict := okf.Validate(b, okf.ValidateOptions{Strict: true})
-	if !resStrict.IsConformant {
-		t.Errorf("Expected bundle to still be syntactically conformant")
-	}
-	if resStrict.GatePassed {
-		t.Errorf("Expected gate to fail under --strict due to superseded verification")
+	if !resStrict.IsConformant || !resStrict.GatePassed {
+		t.Errorf("Expected --strict gate to pass when only historical verification exists, got findings: %v", resStrict.GateFindings)
 	}
 
-	// Now fix verification date: verified after generated
-	b.Concepts["test/concept"].Verified[0].At = "2026-09-05T14:00:00Z"
+	// Append a newer human verification: historical entry stays, trust tier upgrades to human-reviewed
+	b.Concepts["test/concept"].Verified = append(b.Concepts["test/concept"].Verified, okf.Verified{
+		By: "human:reviewer@domain.dev",
+		At: "2026-09-05T14:00:00Z",
+	})
+	if got := okf.TrustTier(b.Concepts["test/concept"]); got != okf.TrustTierHumanReviewed {
+		t.Errorf("Expected TrustTier %q with current human verification, got %q", okf.TrustTierHumanReviewed, got)
+	}
 	resFixed := okf.Validate(b, okf.ValidateOptions{Strict: true})
-	if !resFixed.GatePassed {
-		t.Errorf("Expected gate to pass under --strict when verification is up-to-date, got findings: %v", resFixed.GateFindings)
+	if !resFixed.GatePassed || len(resFixed.GateFindings) != 0 {
+		t.Errorf("Expected gate to pass under --strict with historical + current verification, got findings: %v", resFixed.GateFindings)
 	}
 }
 
