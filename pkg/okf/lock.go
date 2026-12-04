@@ -6,9 +6,41 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var processBundleLocks sync.Map // canonical lockPath -> chan struct{} (cap 1)
+
+func acquireProcessLock(lockPath string, deadline time.Time) (func(), error) {
+	key := filepath.Clean(lockPath)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	chAny, _ := processBundleLocks.LoadOrStore(key, make(chan struct{}, 1))
+	ch := chAny.(chan struct{})
+
+	wait := time.Until(deadline)
+	if wait <= 0 {
+		select {
+		case ch <- struct{}{}:
+			return func() { <-ch }, nil
+		default:
+			return nil, fmt.Errorf("timed out waiting for bundle write lock %q", lockPath)
+		}
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-timer.C:
+		return nil, fmt.Errorf("timed out waiting for bundle write lock %q", lockPath)
+	}
+}
 
 const (
 	// bundleWriteLockFile is the dot-prefixed lock file created inside a bundle root
@@ -61,8 +93,15 @@ func withBundleLockConfig(bundleDir string, timeout, staleAge time.Duration, fn 
 
 func acquireFileLock(lockPath string, timeout, staleAge time.Duration) (func(), error) {
 	deadline := time.Now().Add(timeout)
+	releaseProc, err := acquireProcessLock(lockPath, deadline)
+	if err != nil {
+		return nil, fmt.Errorf("timed out waiting for bundle write lock %q after %s", lockPath, timeout)
+	}
+
 	backoff := 500 * time.Microsecond
 	const maxBackoff = 15 * time.Millisecond
+	const staleCheckInterval = 40 * time.Millisecond
+	nextStaleCheck := time.Now().Add(staleCheckInterval)
 
 	for {
 		// #nosec G304 -- lockPath is confined to bundle root via ensureWithinRoot
@@ -73,20 +112,29 @@ func acquireFileLock(lockPath string, timeout, staleAge time.Duration) (func(), 
 			_ = f.Close()
 
 			return func() {
-				_ = os.Remove(lockPath)
+				removeLockFile(lockPath)
+				releaseProc()
 			}, nil
 		}
 
-		if !errors.Is(err, os.ErrExist) {
+		// Windows NTFS 在锁文件刚被删除（DELETE_PENDING）或短暂被并发/杀软句柄占用时，
+		// OpenFile(O_CREATE|O_EXCL) 可能短暂返回 ErrPermission 而非 ErrExist，按退避重试直至超时。
+		isTransientWindowsLockErr := runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)
+		if !errors.Is(err, os.ErrExist) && !isTransientWindowsLockErr {
+			releaseProc()
 			return nil, fmt.Errorf("failed to acquire bundle write lock %q: %w", lockPath, err)
 		}
 
-		if staleAge > 0 && isLockStale(lockPath, staleAge) {
-			_ = os.Remove(lockPath)
-			continue
+		if staleAge > 0 && errors.Is(err, os.ErrExist) && !time.Now().Before(nextStaleCheck) {
+			nextStaleCheck = time.Now().Add(staleCheckInterval)
+			if isLockStale(lockPath, staleAge) {
+				removeLockFile(lockPath)
+				continue
+			}
 		}
 
 		if time.Now().After(deadline) {
+			releaseProc()
 			return nil, fmt.Errorf("timed out waiting for bundle write lock %q after %s", lockPath, timeout)
 		}
 
@@ -97,6 +145,19 @@ func acquireFileLock(lockPath string, timeout, staleAge time.Duration) (func(), 
 				backoff = maxBackoff
 			}
 		}
+	}
+}
+
+func removeLockFile(lockPath string) {
+	for i := 0; i < 50; i++ {
+		err := os.Remove(lockPath)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if runtime.GOOS != "windows" {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 

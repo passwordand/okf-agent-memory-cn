@@ -111,12 +111,11 @@ func RunMCPServerIO(bundleDir string, in io.Reader, out io.Writer) error {
 		}
 	}
 
-	absRoot, err := filepath.Abs(rootDir)
+	absRoot, err := canonicalizePathWithMissing(rootDir)
 	if err == nil {
-		if evalRoot, err := resolveExistingPath(absRoot); err == nil {
-			absRoot = evalRoot
-		}
 		rootDir = absRoot
+	} else if a, absErr := filepath.Abs(rootDir); absErr == nil {
+		rootDir = a
 	}
 
 	s := &mcpServer{
@@ -349,6 +348,39 @@ func combineWarnings(parts ...string) string {
 	return strings.Join(nonEmpty, "; ")
 }
 
+// canonicalizePathWithMissing 将路径（含尚未创建的末级子目录）沿最近已存在的祖先目录展开真实路径，
+// 统一解析符号链接、Windows 目录 junction 以及 Windows 8.3 短路径（如 RUNNER~1）。
+func canonicalizePathWithMissing(p string) (string, error) {
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	curr := absPath
+	var missingParts []string
+	for {
+		_, lstatErr := os.Lstat(curr)
+		if lstatErr == nil {
+			break
+		}
+		missingParts = append([]string{filepath.Base(curr)}, missingParts...)
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
+	}
+	realCurr, err := resolveExistingPath(curr)
+	if err != nil {
+		return "", err
+	}
+	realCurr, err = filepath.Abs(realCurr)
+	if err != nil {
+		return "", err
+	}
+	parts := append([]string{realCurr}, missingParts...)
+	return filepath.Join(parts...), nil
+}
+
 func (s *mcpServer) resolveBundleDir(callParams mcpToolCallParams) (string, error) {
 	target, err := getStringArg(callParams.Arguments, "bundle", 1000, false)
 	if err != nil {
@@ -381,14 +413,12 @@ func (s *mcpServer) resolveBundleDir(callParams mcpToolCallParams) (string, erro
 
 	// Confinement check: if s.rootDir is configured, target must stay within s.rootDir
 	if s.rootDir != "" {
-		absRoot, err := resolveExistingPath(s.rootDir)
+		absRoot, err := canonicalizePathWithMissing(s.rootDir)
 		if err != nil {
 			absRoot, err = filepath.Abs(s.rootDir)
 			if err != nil {
 				return "", fmt.Errorf("invalid server root directory: %w", err)
 			}
-		} else {
-			absRoot, _ = filepath.Abs(absRoot)
 		}
 
 		var absTarget string
@@ -398,33 +428,10 @@ func (s *mcpServer) resolveBundleDir(callParams mcpToolCallParams) (string, erro
 			absTarget = filepath.Join(s.rootDir, filepath.FromSlash(normTarget))
 		}
 
-		// Walk up to find the closest ancestor that exists and evaluate its symlinks
-		curr := absTarget
-		var missingParts []string
-		for {
-			_, lstatErr := os.Lstat(curr)
-			if lstatErr == nil {
-				break
-			}
-			missingParts = append([]string{filepath.Base(curr)}, missingParts...)
-			parent := filepath.Dir(curr)
-			if parent == curr {
-				break
-			}
-			curr = parent
-		}
-
-		realCurr, err := resolveExistingPath(curr)
+		realTarget, err := canonicalizePathWithMissing(absTarget)
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve bundle path %q: %w", target, err)
 		}
-		realCurr, err = filepath.Abs(realCurr)
-		if err != nil {
-			return "", err
-		}
-
-		parts := append([]string{realCurr}, missingParts...)
-		realTarget := filepath.Join(parts...)
 
 		rel, err := filepath.Rel(absRoot, realTarget)
 		normRel := strings.ReplaceAll(rel, "\\", "/")
